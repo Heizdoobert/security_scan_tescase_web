@@ -148,18 +148,33 @@ def test_injection_detects_xss_reflection(home, monkeypatch):
 
     def fake_fetch(url, ua, to, cap):
         # discovery: one form on the base page
-        if "MARKER" in url or injection.XSS_MARKER in url:
-            return _resp([], body=b"<html>echo " + injection.XSS_MARKER.encode() + b"</html>")
         return _resp(
             [], body=b"<form action='/login' method='post'>"
                      b"<input name='user'></form>", status=200)
 
+    def fake_request(method, url, body=None):
+        body_s = (body or b"").decode("utf-8", "replace")
+        # the XSS marker is reflected verbatim (unescaped) in the response
+        if injection.XSS_MARKER in body_s:
+            r = _resp([], body=b"<html>echo " + injection.XSS_MARKER.encode()
+                      + b"</html>", status=200)
+        else:
+            r = _resp([], body=b"<html>ok</html>", status=200)
+        meta = {"method": method, "url": url,
+                "body": body_s,
+                "headers": {"Content-Type": "application/x-www-form-urlencoded"}}
+        return r, meta
+
     monkeypatch.setattr(injection, "_fetch", fake_fetch)
+    monkeypatch.setattr(injection, "_request", fake_request)
     n, findings, note = injection.run_injection(site)
     assert any(f["check_id"].startswith("xss-") for f in findings)
     xss = next(f for f in findings if f["check_id"].startswith("xss-"))
     assert xss["severity"] == "High"
     assert xss["owasp"].startswith("A03")
+    # the finding now carries a replayable PoC block
+    assert "REQUEST:" in xss["evidence"]
+    assert "RESPONSE_BODY" in xss["evidence"]
 
 
 # ---------------------------------------------------------------- proreport

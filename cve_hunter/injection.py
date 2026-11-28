@@ -9,10 +9,14 @@ exploiting them. The contract, enforced in code:
 - **Reflected XSS**: inject a distinctive inert marker and check whether it
   is reflected UN-ESCAPED into the response. The marker is non-executable
   text — we only test reflection, we never rely on execution.
-- **Command injection**: append one benign, read-only marker command
-  (``; echo CVEHUNTER_CMDINJ_PROBE``) and check for the marker. The command
-  is non-destructive (no file access, no persistence, no data access). This is
-  the minimal, standard benign-marker detection technique — not a shell.
+
+**OS command injection is intentionally NOT detected.** Marker-based cmd-inj
+detection (send `; echo MARKER`, look for the marker) cannot distinguish
+command EXECUTION from plain input REFLECTION — any app that echoes its input
+(prefill, notices, error pages) reflects the marker and produces a false
+"Critical RCE" finding. Reliable cmd-inj detection needs a time-based or
+DNS-callback oracle, which is out of scope for this bounded stateless probe.
+A scanner that sells must never emit a false Critical — precision over recall.
 
 Hard bounds (never exceeded): at most ``MAX_PROBES`` probe requests per site,
 bodies capped at ``BODY_CAP``, per-request timeout reused from recon. All
@@ -48,7 +52,6 @@ SQLI_MARKERS = (
     "com.microsoft.sqlserver", "driver.php",
 )
 XSS_MARKER = "cvehunter_xss_probe_9f3a2c"
-CMD_MARKER = "CVEHUNTER_CMDINJ_PROBE"
 
 OWASP_INJECTION = "A03:2021 Injection"
 
@@ -139,11 +142,12 @@ def _discover_forms(site: dict) -> list[dict]:
             am = ACTION_RE.search(tag)
             action = am.group(1) if am else ""
             window = body[m.end(): m.end() + 400]
-            nm = INPUT_NAME_RE.search(window)
+            # consider every input/select/textarea name in the form (up to 3)
+            names = INPUT_NAME_RE.findall(window)[:3]
             mm = METHOD_RE.search(tag)
             method = mm.group(1) if mm else "GET"
-            if nm:
-                consider(action or page_url, method, nm.group(1))
+            for nm in names:
+                consider(action or page_url, method, nm)
         # query-string links as GET candidates
         for href in A_HREF_RE.findall(body)[:4]:
             if "=" in href:
@@ -163,13 +167,65 @@ def _discover_forms(site: dict) -> list[dict]:
     return out[:8]
 
 
-def _probe_once(candidate: dict, value: str) -> dict:
-    """Send one probe request with ``candidate['param']`` = ``value``."""
+def _request(method: str, url: str, body: bytes | None = None) -> tuple[dict, dict]:
+    """One bounded GET or form-POST. Returns ``(response_dict, request_meta)``.
+
+    ``request_meta`` carries method/url/headers/body so a finding can carry a
+    replayable PoC (exact request). Error contract matches ``recon._fetch``:
+    never raises; transport problems become ``kind='transport_error'``.
+    """
+    import urllib.request
+
+    from .recon import _OPENER, _header_list, _safe_close
+
+    headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
+    if body is not None:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    meta = {
+        "method": method,
+        "url": url,
+        "body": (body or b"").decode("utf-8", "replace"),
+        "headers": headers,
+    }
+    try:
+        with _OPENER.open(req, timeout=RECON_TIMEOUT) as resp:
+            r = {
+                "kind": "http",
+                "status": resp.status,
+                "headers": _header_list(resp.headers),
+                "body": resp.read(BODY_CAP),
+            }
+            return r, meta
+    except urllib.error.HTTPError as e:
+        try:
+            b = e.read(BODY_CAP)
+        except Exception:
+            b = b""
+        _safe_close(e)
+        r = {"kind": "http", "status": e.code,
+             "headers": _header_list(e.headers), "body": b}
+        return r, meta
+    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as e:
+        reason = getattr(e, "reason", None) or str(e)
+        return {"kind": "transport_error", "reason": str(reason)[:160]}, meta
+
+
+def _probe_once(candidate: dict, value: str) -> tuple[dict, dict]:
+    """Send one probe with ``candidate['param']`` = ``value`` (GET or form POST).
+
+    Returns ``(response_dict, request_meta)`` — request_meta is what a bounty
+    report needs to render an exact, replayable request.
+    """
+    param = candidate["param"]
+    method = (candidate.get("method") or "GET").upper()
     url = candidate["url"]
+    if method == "POST":
+        body = f"{_urlenc(param)}={_urlenc(value)}".encode()
+        return _request("POST", url, body)
     sep = "&" if "?" in url else "?"
-    full = f"{url}{sep}{_urlenc(candidate['param'])}={_urlenc(value)}"
-    r = _fetch(full, USER_AGENT, RECON_TIMEOUT, BODY_CAP)
-    return r
+    full = f"{url}{sep}{_urlenc(param)}={_urlenc(value)}"
+    return _request("GET", full)
 
 
 def _urlenc(s: str) -> str:
@@ -177,11 +233,32 @@ def _urlenc(s: str) -> str:
     return urllib.parse.quote(s, safe="")
 
 
+def _poc_evidence(meta: dict, resp: dict, value: str, note: str) -> str:
+    """Structured, replayable PoC block stored on the finding's evidence."""
+    body = resp.get("body") or b""
+    shown = body[:1200].decode("utf-8", "replace")
+    lines = [
+        f"REQUEST: {meta['method']} {meta['url']}",
+    ]
+    for h in ("Content-Type", "User-Agent"):
+        if h in meta["headers"]:
+            lines.append(f"REQUEST_HEADER: {h}: {meta['headers'][h]}")
+    if meta["body"]:
+        lines.append(f"REQUEST_BODY: {meta['body']}")
+    lines.append("---")
+    lines.append(f"RESPONSE: HTTP/1.1 {resp.get('status') or '?'} ({len(body)} bytes)")
+    lines.append("RESPONSE_BODY (first 1200 bytes):")
+    lines.append(shown)
+    lines.append("---")
+    lines.append(f"DETECTION: {note}")
+    return "\n".join(lines)
+
+
 def _detect_sql_i(candidate: dict, requests: list[int]) -> tuple[dict | None, int]:
     import urllib.parse
     base_val = "1"
     try:
-        r_base = _probe_once(candidate, base_val)
+        r_base, _meta_base = _probe_once(candidate, base_val)
     except Exception:
         return None, 1
     n = 1
@@ -190,7 +267,7 @@ def _detect_sql_i(candidate: dict, requests: list[int]) -> tuple[dict | None, in
     base_body = _decode(r_base.get("body", b"")).lower()
     # inject a single quote (detection only, read-only)
     try:
-        r_q = _probe_once(candidate, "1'")
+        r_q, meta_q = _probe_once(candidate, "1'")
         n += 1
     except Exception:
         return None, n
@@ -214,11 +291,19 @@ def _detect_sql_i(candidate: dict, requests: list[int]) -> tuple[dict | None, in
                         "extracted.",
             impact="Potential full database compromise (read/write) and, in "
                    "many stacks, remote code execution.",
-            evidence=f"param={candidate['param']}; baseline={r_base.get('status')}; "
-                     f"probe '1' -> {q_status}; signature={hit or 'error page'}",
-            remediation="Use parameterized queries / prepared statements and "
-                        "an ORM; validate and escape all input; least-privilege "
-                        "DB accounts.",
+            evidence=(f"param={candidate['param']}; baseline={r_base.get('status')}; "
+                     f"probe '1' -> {q_status}; signature={sig}\n"
+                     + _poc_evidence(meta_q, r_q, "1'", sig)),
+            remediation=(
+                "Stop concatenating input into SQL. Use parameterised queries / "
+                "prepared statements (or an ORM) so the value is bound, never "
+                "interpolated — e.g. `cur.execute(\"SELECT ... WHERE user_name=? "
+                "AND password=?\", (user_name, password))` instead of an f-string. "
+                "Additionally: return a generic error page that never echoes the "
+                "query or DB internals, validate/type-check numeric inputs, and "
+                "run the DB account with least privilege (no FILE access, no "
+                "cross-schema SELECT)."
+            ),
             references="https://owasp.org/www-community/attacks/SQL_Injection",
         ), n
     return None, n
@@ -226,7 +311,7 @@ def _detect_sql_i(candidate: dict, requests: list[int]) -> tuple[dict | None, in
 
 def _detect_xss(candidate: dict) -> tuple[dict | None, int]:
     try:
-        r = _probe_once(candidate, XSS_MARKER)
+        r, meta = _probe_once(candidate, XSS_MARKER)
     except Exception:
         return None, 1
     if r.get("kind") != "http":
@@ -244,42 +329,14 @@ def _detect_xss(candidate: dict) -> tuple[dict | None, int]:
                         f"'{candidate['param']}'. Detection only — the marker "
                         "is non-executable text.",
             impact="Arbitrary script execution in a victim's browser "
-                   "(session theft, defacement).",
-            evidence=f"param={candidate['param']}; status={r.get('status')}; "
-                     f"marker reflected verbatim",
+                   "(session theft, defacement, account takeover).",
+            evidence=(f"param={candidate['param']}; status={r.get('status')}; "
+                      "marker reflected verbatim (unescaped)\n"
+                      + _poc_evidence(meta, r, XSS_MARKER,
+                                     "marker reflected unescaped in response")),
             remediation="Context-aware output encoding, a restrictive CSP, "
                         "and safe DOM APIs; never echo raw user input.",
             references="https://owasp.org/www-community/attacks/xss/",
-        ), 1
-    return None, 1
-
-
-def _detect_cmdinj(candidate: dict) -> tuple[dict | None, int]:
-    try:
-        r = _probe_once(candidate, f"1; echo {CMD_MARKER}")
-    except Exception:
-        return None, 1
-    if r.get("kind") != "http":
-        return None, 1
-    body = _decode(r.get("body", b""))
-    if CMD_MARKER in body:
-        return _finding(
-            check_id=f"cmdinj-{_ep(candidate)}-{_slug(candidate['param'])}",
-            title=f"OS command injection on parameter '{candidate['param']}'",
-            severity="Critical", cvss_score=9.8,
-            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
-            cwe="CWE-78", owasp=OWASP_INJECTION,
-            description=f"A benign marker command appended to "
-                        f"'{candidate['param']}' was executed and its output "
-                        "reflected. Detection only — a single non-destructive "
-                        "'echo' was run; no files accessed, no shell obtained.",
-            impact="Remote code execution on the host; full compromise.",
-            evidence=f"param={candidate['param']}; status={r.get('status')}; "
-                     f"marker {CMD_MARKER} present",
-            remediation="Never pass user input to a shell; use allow-listed "
-                        "arguments with subprocess (shell=False) and strict "
-                        "validation.",
-            references="https://owasp.org/www-community/attacks/Code_Injection",
         ), 1
     return None, 1
 
@@ -332,12 +389,6 @@ def run_injection(site: dict) -> tuple[int, list[dict], str]:
             findings.append(f2)
         if budget <= 0:
             break
-        # cmd-inj (1 request)
-        f3, n3 = _detect_cmdinj(c)
-        requests += n3
-        budget -= n3
-        if f3:
-            findings.append(f3)
 
     if not findings:
         return requests, [], "no injection signatures detected"

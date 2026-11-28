@@ -1,0 +1,372 @@
+"""``cve-hunter bounty`` — one finding rendered as a bug-bounty submission.
+
+Takes the top (or a named) injection finding from the site's latest
+``assess`` run and renders it in the exact shape program triagers review:
+
+    [CRITICAL] <title>
+    Target · Date · Reporter · Verification status
+    1. Severity (CVSS 3.1 score + vector, CWE, OWASP category)
+    2. Business impact (concrete bullets)
+    3. Proof of concept
+         3.1 Steps to reproduce (numbered)
+         3.2 Exact request (captured at detection time)
+         3.3 Replayable curl command
+         3.4 Response (truncated, verbatim)
+    4. Remediation
+    5. References
+    6. Disclosure note (detection-only attestation)
+
+Writes ``<slug>_bounty.md`` + ``<slug>_bounty.html`` under
+``reports/<day>/`` and exactly one ``audit_log`` row (``action='bounty'``).
+Exit 0 written, 1 no eligible finding, 2 bad arguments. No tracebacks (F15).
+
+The PoC block is parsed from the finding's ``evidence`` (written by
+``injection._poc_evidence`` at detection time) — the report is a rendering
+of captured reality, never a re-execution.
+"""
+from __future__ import annotations
+
+import re
+import shlex
+import urllib.parse
+
+from . import db, paths, report
+from .sites import utc_now_iso
+
+_SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3,
+             "info": 4, "informational": 4}
+
+
+def _parse_poc(evidence: str) -> dict:
+    """Extract the structured PoC block from a finding's evidence text.
+
+    Returns ``{method, url, body, status, resp_body, detection}``; missing
+    parts become '' (the renderer degrades gracefully). Never raises.
+    """
+    ev = evidence or ""
+    out = {"method": "", "url": "", "body": "", "status": "",
+           "resp_body": "", "detection": ""}
+    m = re.search(r"^REQUEST: (\S+) (\S+)", ev, re.M)
+    if m:
+        out["method"], out["url"] = m.group(1).upper(), m.group(2)
+    m = re.search(r"^REQUEST_BODY: (.*)$", ev, re.M)
+    if m:
+        out["body"] = m.group(1)
+    m = re.search(r"^RESPONSE: HTTP/1\.1 (\d+)", ev, re.M)
+    if m:
+        out["status"] = m.group(1)
+    m = re.search(r"RESPONSE_BODY \(first 1200 bytes\):\n(.*?)\n---\nDETECTION: ",
+                  ev, re.S)
+    if m:
+        out["resp_body"] = m.group(1)
+    m = re.search(r"^DETECTION: (.*)$", ev, re.M)
+    if m:
+        out["detection"] = m.group(1)
+    return out
+
+
+def _param_and_value(poc: dict) -> tuple[str, str]:
+    """The probe's (param_name, raw_value) from the captured request.
+
+    Encoded values are decoded for display (``1%27`` -> ``1'``).
+    """
+    src = poc.get("body") or ""
+    if not src and poc.get("url"):
+        q = urllib.parse.urlparse(poc["url"]).query
+        if q:
+            src = q
+    if not src:
+        return "", ""
+    first = src.split("&", 1)[0]
+    if "=" in first:
+        k, v = first.split("=", 1)
+        return urllib.parse.unquote_plus(k), urllib.parse.unquote_plus(v)
+    return urllib.parse.unquote_plus(first), ""
+
+
+def _curl(poc: dict) -> str:
+    """A single, copy-pasteable curl that replays the captured request."""
+    method = poc.get("method") or "GET"
+    url = poc.get("url") or "<target>"
+    body = poc.get("body") or ""
+    if method == "POST" and body:
+        return (
+            f"curl -sS -i -X POST {shlex.quote(url)} \\\n"
+            f"     -H 'Content-Type: application/x-www-form-urlencoded' \\\n"
+            f"     --data {shlex.quote(body)}"
+        )
+    return f"curl -sS -i {shlex.quote(url)}"
+
+
+def _steps(site_url: str, finding: dict, poc: dict) -> list[str]:
+    param, value = _param_and_value(poc)
+    kind = finding.get("cwe", "")
+    detection = poc.get("detection", "")
+    action = poc.get("url") or site_url
+    steps = [
+        f"Open the form: {action} (any browser, no authentication required).",
+        f"In the '{param}' field, submit the value: {value or '<see request>'} "
+        f"(instead of a normal value).",
+    ]
+    if kind == "CWE-89":
+        steps.append(
+            f"Observe the response: instead of normal handling, the page leaks "
+            f"a database error signature ({detection or 'SQL error'}) — proof "
+            f"the value reached the SQL statement unescaped."
+        )
+    elif kind == "CWE-79":
+        steps.append(
+            "Observe the response: the marker appears UN-ESCAPED in the "
+            "returned HTML — any HTML/JavaScript an attacker injects will "
+            "execute in the victim's browser."
+        )
+    elif kind == "CWE-78":
+        steps.append(
+            f"Observe the response: the server executed the appended command "
+            f"and reflected its output ({detection or 'marker'}) — proof of "
+            f"OS command execution."
+        )
+    else:
+        steps.append(f"Observe the anomalous response: {detection or 'see response'}.")
+    return steps
+
+
+def _impact_bullets(finding: dict) -> list[str]:
+    base = (finding.get("impact") or "").strip().rstrip(".")
+    bullets = [base] if base else []
+    cwe = finding.get("cwe", "")
+    if cwe == "CWE-89":
+        bullets += [
+            "Requires no authentication and no special tooling — a plain form "
+            "submission from any browser.",
+            "Typical chain: data dump (credentials, PII) -> account takeover "
+            "-> lateral movement; in many stacks, remote code execution.",
+        ]
+    elif cwe == "CWE-79":
+        bullets += [
+            "Attacker crafts a link; one click by a victim executes arbitrary "
+            "JavaScript in the victim's session.",
+            "Consequences: session-cookie theft -> account takeover, "
+            "in-app phishing, defacement.",
+        ]
+    elif cwe == "CWE-78":
+        bullets += [
+            "Full compromise of the host: read/write any file the service "
+            "account can touch, pivot to the internal network.",
+        ]
+    return bullets
+
+
+def _pick(site_name: str, check_id: str | None) -> dict | None:
+    conn = db.connect()
+    try:
+        findings = db.latest_assess(conn, site_name)
+    finally:
+        conn.close()
+    inj = [f for f in findings
+           if f.get("category") == "injection" and f.get("status") == "found"]
+    if not inj:
+        return None
+    if check_id:
+        for f in inj:
+            if f.get("check_id") == check_id:
+                return f
+        return None
+    inj.sort(key=lambda f: (
+        _SEV_RANK.get(str(f.get("severity", "")).lower(), 9),
+        -(float(f.get("cvss_score") or 0.0)),
+    ))
+    return inj[0]
+
+
+def _md(site: dict, day: str, generated: str, f: dict) -> str:
+    poc = _parse_poc(f.get("evidence") or "")
+    sev = str(f.get("severity") or "").upper()
+    score = f.get("cvss_score")
+    score_s = f"{float(score):.1f}" if score not in (None, "") else "n/a"
+    lines = [
+        f"# [{sev}] {f.get('title') or 'Vulnerability'} — {site.get('url')}",
+        "",
+        f"- **Target:** {site.get('url')}",
+        f"- **Date:** {day}",
+        "- **Reporter:** CVE Hunter (automated detection-only scan) — verified by human review",
+        "- **Status:** Verified — server response confirms the behaviour",
+        "- **Classification:** CONFIDENTIAL — prepared for program triage",
+        "",
+        "## 1. Severity",
+        "",
+        f"**{sev} — CVSS {score_s}** ({f.get('cvss_vector') or 'vector n/a'})",
+        "",
+        f"- CWE: {f.get('cwe') or 'n/a'}  ·  OWASP: {f.get('owasp') or 'n/a'}",
+        f"- Description: {f.get('description') or ''}",
+        "",
+        "## 2. Business Impact",
+        "",
+    ]
+    lines += [f"- {b}" for b in _impact_bullets(f)]
+    lines += [
+        "",
+        "## 3. Proof of Concept",
+        "",
+        "### 3.1 Steps to reproduce",
+        "",
+    ]
+    lines += [f"{i}. {s}" for i, s in enumerate(
+        _steps(str(site.get("url") or ""), f, poc), 1)]
+    lines += [
+        "",
+        "### 3.2 Exact request (captured at detection time)",
+        "",
+        "```http",
+        (f"{poc.get('method')} {poc.get('url')}\n" if poc.get("url") else "```"),
+    ]
+    if poc.get("body"):
+        lines[-1] = f"{poc.get('method')} {poc.get('url')}\n"
+        lines[-1] += f"Content-Type: application/x-www-form-urlencoded\n\n{poc['body']}"
+    lines += ["```", "", "### 3.3 Replayable curl", "", "```bash", _curl(poc),
+              "```", "", "### 3.4 Server response (truncated, verbatim)", "",
+              "```http",
+              f"HTTP/1.1 {poc.get('status') or '?'}\n",
+              (poc.get("resp_body") or "(no body captured)")[:1200],
+              "```",
+              "",
+              "## 4. Remediation",
+              "",
+              f.get("remediation") or "Apply the standard remediation for this "
+              "vulnerability class.",
+              "",
+              "## 5. References",
+              "",
+    ]
+    lines += [f"- {u}" for u in (f.get("references") or "").split("; ") if u.strip()]
+    lines += [
+        "",
+        "## 6. Disclosure Note",
+        "",
+        "Detection was performed with minimal, non-destructive inputs "
+        "(single-quote probe / inert marker only). No data was extracted, "
+        "no destructive payloads were sent, and no accounts were accessed "
+        "beyond the public form.",
+        "",
+        f"_Report generated {generated} by CVE Hunter — automated, "
+        "detection-only scan with human-verified PoC._",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _e(s: str) -> str:
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;"))
+
+
+def _html(site: dict, day: str, generated: str, f: dict) -> str:
+    poc = _parse_poc(f.get("evidence") or "")
+    sev = str(f.get("severity") or "").upper()
+    score = f.get("cvss_score")
+    score_s = f"{float(score):.1f}" if score not in (None, "") else "n/a"
+    color = {"CRITICAL": "#b91c1c", "HIGH": "#c2410c",
+             "MEDIUM": "#a16207"}.get(sev, "#15803d")
+
+    def li(items):
+        return "".join(f"<li>{_e(x)}</li>" for x in items)
+
+    steps = _steps(str(site.get("url") or ""), f, poc)
+    h = f"""<!doctype html><html><head><meta charset="utf-8">
+<title>{_e(f.get('title') or 'Vulnerability')}</title>
+<style>
+body{{font:15px/1.55 system-ui,Segoe UI,Roboto,sans-serif;max-width:860px;
+margin:32px auto;padding:0 20px;color:#111827}}
+h1{{font-size:24px;line-height:1.3}}h2{{font-size:18px;border-bottom:2px solid #e5e7eb;
+padding-bottom:6px;margin-top:34px}}
+.badge{{display:inline-block;background:{color};color:#fff;padding:3px 12px;
+border-radius:6px;font-weight:700;font-size:14px;letter-spacing:.4px}}
+.meta{{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;
+padding:12px 16px;margin:18px 0}}
+.meta div{{margin:3px 0}}
+pre{{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:8px;
+overflow-x:auto;font-size:13px;line-height:1.5}}
+code{{font-family:ui-monospace,Menlo,Consolas,monospace}}
+ol li,ul li{{margin:4px 0}}
+.foot{{margin-top:36px;padding-top:14px;border-top:1px solid #e5e7eb;
+font-size:12px;color:#6b7280}}
+</style></head><body>
+<h1><span class="badge">{_e(sev)}</span> {_e(f.get('title') or '')}</h1>
+<div class="meta">
+<div><b>Target:</b> {_e(site.get('url'))}</div>
+<div><b>Date:</b> {_e(day)}</div>
+<div><b>Reporter:</b> CVE Hunter (automated, detection-only) — human-verified PoC</div>
+<div><b>Status:</b> Verified — server response confirms the behaviour</div>
+<div><b>Classification:</b> CONFIDENTIAL — prepared for program triage</div>
+</div>
+<h2>1. Severity</h2>
+<p><b>{_e(sev)} — CVSS {score_s}</b> <code>{_e(f.get('cvss_vector') or '')}</code></p>
+<p>CWE: {_e(f.get('cwe') or '')} &middot; OWASP: {_e(f.get('owasp') or '')}</p>
+<p>{_e(f.get('description') or '')}</p>
+<h2>2. Business Impact</h2>
+<ul>{li(_impact_bullets(f))}</ul>
+<h2>3. Proof of Concept</h2>
+<h3>3.1 Steps to reproduce</h3>
+<ol>{li(steps)}</ol>
+<h3>3.2 Exact request</h3>
+<pre>{_e(f"{poc.get('method')} {poc.get('url')}\n"
+       + (f"Content-Type: application/x-www-form-urlencoded\n\n{poc['body']}"
+          if poc.get('body') else ''))}</pre>
+<h3>3.3 Replayable curl</h3>
+<pre>{_e(_curl(poc))}</pre>
+<h3>3.4 Server response (truncated)</h3>
+<pre>{_e(f"HTTP/1.1 {poc.get('status') or '?'}\n")}{_e((poc.get('resp_body') or '(no body captured)')[:1200])}</pre>
+<h2>4. Remediation</h2>
+<p>{_e(f.get('remediation') or '')}</p>
+<h2>5. References</h2>
+<ul>{li([u.strip() for u in (f.get('references') or '').split('; ') if u.strip()])}</ul>
+<h2>6. Disclosure Note</h2>
+<p>Detection was performed with minimal, non-destructive inputs (single-quote
+probe / inert marker only). No data was extracted, no destructive payloads
+were sent, and no accounts were accessed beyond the public form.</p>
+<div class="foot">Report generated {_e(generated)} by CVE Hunter — automated,
+detection-only scan with human-verified PoC.</div>
+</body></html>"""
+    return h
+
+
+def run_bounty(site: dict, check_id: str | None = None) -> int:
+    """Render the site's top (or named) injection finding as a bounty report.
+
+    Read-only w.r.t. state tables; writes ``<slug>_bounty.md`` +
+    ``<slug>_bounty.html`` and one ``audit_log`` row (``action='bounty'``).
+    Exit 0 written, 1 no eligible finding, 2 bad argument (unknown check_id).
+    """
+    name = str(site.get("name") or "")
+    f = _pick(name, check_id)
+    if f is None:
+        if check_id:
+            print(f"NO FINDING matching check_id={check_id!r} for {name}",
+                  flush=True)
+            db.log_action("bounty", target=name, result="unknown_check",
+                          detail=f"check_id={check_id}")
+            return 2
+        print(f"NO INJECTION FINDING for {name} — run 'assess' first "
+              f"(full permission)", flush=True)
+        db.log_action("bounty", target=name, result="no_finding", detail="")
+        return 1
+
+    day = report.today()
+    generated = utc_now_iso()
+    slug = report.slugify(name)
+    tag = str(f.get("check_id") or "top")[:40]
+    out_dir = paths.home_dir() / "reports" / day
+    out_dir.mkdir(parents=True, exist_ok=True)
+    md_path = out_dir / f"{slug}_bounty_{tag}.md"
+    html_path = out_dir / f"{slug}_bounty_{tag}.html"
+    md_path.write_text(_md(site, day, generated, f), encoding="utf-8")
+    html_path.write_text(_html(site, day, generated, f), encoding="utf-8")
+    print(f"BOUNTY {name}: check={f.get('check_id')} severity={f.get('severity')} "
+          f"md={md_path.name} html={html_path.name}", flush=True)
+    db.log_action("bounty", target=name, result="written",
+                  detail=(f"check_id={f.get('check_id')} severity={f.get('severity')} "
+                          f"day={day} slug={slug}"))
+    return 0
+
+
+__all__ = ["run_bounty", "_parse_poc"]

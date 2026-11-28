@@ -114,6 +114,14 @@ def build_parser() -> _Parser:
         help="write the professional assessment report: <slug>_pro.md + <slug>_pro.html (S12)")
     sp_proreport.add_argument("ref", help="site url or name")
 
+    sp_bounty = sub.add_parser(
+        "bounty",
+        help="render the top injection finding as a bounty submission: "
+             "<slug>_bounty_<check>.md + .html (A13)")
+    sp_bounty.add_argument("ref", help="site url or name")
+    sp_bounty.add_argument("--check", default=None,
+                           help="specific check_id (default: highest-severity injection finding)")
+
     up = sub.add_parser("audit", help="print audit_log rows (newest first)")
     up.add_argument("--last", type=int, default=20, help="max rows (default 20)")
 
@@ -435,6 +443,26 @@ def cmd_proreport(args: argparse.Namespace) -> int:
     return proreport.run_proreport(site)
 
 
+def cmd_bounty(args: argparse.Namespace) -> int:
+    """``bounty`` (A13): render the top injection finding as a bounty
+    submission (MD + HTML).
+
+    Unknown site -> pinned ``UNKNOWN SITE: <ref>`` + exit 1. The
+    no-finding / unknown-check paths (exit 1/2) and the exactly-one-audit-row
+    side effect are handled inside ``bounty.run_bounty``; no tracebacks (F15).
+    """
+    from . import bounty
+
+    sites = load_sites()
+    site = find_site(sites, args.ref)
+    if site is None:
+        print(f"UNKNOWN SITE: {args.ref}", flush=True)
+        db.log_action("bounty", target=str(args.ref), result="unknown_site",
+                      detail=f"input={args.ref}")
+        return 1
+    return bounty.run_bounty(site, check_id=getattr(args, "check", None))
+
+
 # ------------------------------------------------------------------- S10: init / scan / scan-all / digest
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -530,6 +558,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_assess(args)
         if args.command == "proreport":
             return cmd_proreport(args)
+        if args.command == "bounty":
+            return cmd_bounty(args)
         if args.command == "audit":
             return cmd_audit(args)
         if args.command == "init":
