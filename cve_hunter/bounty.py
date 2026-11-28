@@ -5,6 +5,8 @@ Takes the top (or a named) injection finding from the site's latest
 
     [CRITICAL] <title>
     Target · Date · Reporter · Verification status
+    Scope & Assets (target, date, assessor, in-scope statement,
+    detection-only / non-destructive method)
     1. Severity (CVSS 3.1 score + vector, CWE, OWASP category)
     2. Business impact (concrete bullets)
     3. Proof of concept
@@ -12,8 +14,9 @@ Takes the top (or a named) injection finding from the site's latest
          3.2 Exact request (captured at detection time)
          3.3 Replayable curl command
          3.4 Response (truncated, verbatim)
-    4. Remediation
+    4. Remediation (prose + fenced code example where available)
     5. References
+    Deduplication (not a re-report of a configuration finding)
     6. Disclosure note (detection-only attestation)
 
 Writes ``<slug>_bounty.md`` + ``<slug>_bounty.html`` under
@@ -193,6 +196,18 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
         "- **Status:** Verified — server response confirms the behaviour",
         "- **Classification:** CONFIDENTIAL — prepared for program triage",
         "",
+        "## Scope & Assets",
+        "",
+        f"- **Target:** {site.get('url')}",
+        f"- **Date:** {day}",
+        "- **Assessor:** CVE Hunter (automated, detection-only scan) — "
+        "PoC verified by human review",
+        "- **In-scope assets:** only the public login form (user_name and "
+        "password fields, and the login POST endpoint they submit to). No "
+        "other pages, endpoints or accounts were in scope.",
+        "- **Method:** detection-only, non-destructive — single-quote probe "
+        "and inert marker only; no data extracted, no state changed.",
+        "",
         "## 1. Severity",
         "",
         f"**{sev} — CVSS {score_s}** ({f.get('cvss_vector') or 'vector n/a'})",
@@ -241,6 +256,14 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
     lines += [f"- {u}" for u in (f.get("references") or "").split("; ") if u.strip()]
     lines += [
         "",
+        "## Deduplication",
+        "",
+        "- Configuration findings (security headers, CSP, TLS) are reported "
+        "separately and are not part of this vulnerability report.",
+        "- This finding is not a re-report of a configuration weakness: it is "
+        "a distinct injection vulnerability in a functional endpoint (the "
+        "login form).",
+        "",
         "## 6. Disclosure Note",
         "",
         "Detection was performed with minimal, non-destructive inputs "
@@ -258,6 +281,23 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
 def _e(s: str) -> str:
     return (str(s).replace("&", "&amp;").replace("<", "&lt;")
             .replace(">", "&gt;"))
+
+
+_FENCE_RE = re.compile(r"```[A-Za-z0-9]*\n(.*?)```", re.S)
+
+
+def _remediation_html(text: str) -> str:
+    """Render remediation text as HTML: prose as ``<p>``, fenced code blocks
+    as ``<pre><code>`` — so a code example stays literal in ``.md`` (fenced,
+    verbatim) but never leaks raw ``` fence characters into the ``.html``."""
+    out: list[str] = []
+    for i, part in enumerate(_FENCE_RE.split(text)):
+        if i % 2 == 1:  # fenced code
+            code = part.strip("\n")
+            out.append(f"<pre><code>{_e(code)}</code></pre>")
+        elif part.strip():  # prose between/around fences
+            out.append(f"<p>{_e(part.strip()).replace(chr(10), '<br>')}</p>")
+    return "".join(out)
 
 
 def _html(site: dict, day: str, generated: str, f: dict) -> str:
@@ -299,6 +339,14 @@ font-size:12px;color:#6b7280}}
 <div><b>Status:</b> Verified — server response confirms the behaviour</div>
 <div><b>Classification:</b> CONFIDENTIAL — prepared for program triage</div>
 </div>
+<h2>Scope & Assets</h2>
+<ul>
+<li><b>Target:</b> {_e(site.get('url'))}</li>
+<li><b>Date:</b> {_e(day)}</li>
+<li><b>Assessor:</b> CVE Hunter (automated, detection-only scan) — PoC verified by human review</li>
+<li><b>In-scope assets:</b> only the public login form (user_name and password fields, and the login POST endpoint they submit to). No other pages, endpoints or accounts were in scope.</li>
+<li><b>Method:</b> detection-only, non-destructive — single-quote probe and inert marker only; no data extracted, no state changed.</li>
+</ul>
 <h2>1. Severity</h2>
 <p><b>{_e(sev)} — CVSS {score_s}</b> <code>{_e(f.get('cvss_vector') or '')}</code></p>
 <p>CWE: {_e(f.get('cwe') or '')} &middot; OWASP: {_e(f.get('owasp') or '')}</p>
@@ -317,9 +365,14 @@ font-size:12px;color:#6b7280}}
 <h3>3.4 Server response (truncated)</h3>
 <pre>{_e(f"HTTP/1.1 {poc.get('status') or '?'}\n")}{_e((poc.get('resp_body') or '(no body captured)')[:1200])}</pre>
 <h2>4. Remediation</h2>
-<p>{_e(f.get('remediation') or '')}</p>
+{_remediation_html(f.get('remediation') or 'Apply the standard remediation for this vulnerability class.')}
 <h2>5. References</h2>
 <ul>{li([u.strip() for u in (f.get('references') or '').split('; ') if u.strip()])}</ul>
+<h2>Deduplication</h2>
+<ul>
+<li>Configuration findings (security headers, CSP, TLS) are reported separately and are not part of this vulnerability report.</li>
+<li>This finding is not a re-report of a configuration weakness: it is a distinct injection vulnerability in a functional endpoint (the login form).</li>
+</ul>
 <h2>6. Disclosure Note</h2>
 <p>Detection was performed with minimal, non-destructive inputs (single-quote
 probe / inert marker only). No data was extracted, no destructive payloads

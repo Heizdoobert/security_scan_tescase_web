@@ -295,10 +295,21 @@ def _detect_sql_i(candidate: dict, requests: list[int]) -> tuple[dict | None, in
                      f"probe '1' -> {q_status}; signature={sig}\n"
                      + _poc_evidence(meta_q, r_q, "1'", sig)),
             remediation=(
-                "Stop concatenating input into SQL. Use parameterised queries / "
-                "prepared statements (or an ORM) so the value is bound, never "
-                "interpolated — e.g. `cur.execute(\"SELECT ... WHERE user_name=? "
-                "AND password=?\", (user_name, password))` instead of an f-string. "
+                "Stop concatenating user input into SQL. Use parameterised "
+                "queries / prepared statements (or an ORM) so the value is "
+                "bound by the driver, never interpolated into the SQL string:\n"
+                "\n"
+                "```python\n"
+                "# before (vulnerable): input concatenated into the SQL text\n"
+                "sql = \"SELECT * FROM users WHERE user_name=%s AND \" \\\n"
+                "      \"password=%s\" % (user_name, password)\n"
+                "cur.execute(sql)  # attacker-controlled input reaches the DB\n"
+                "\n"
+                "# after (safe): parameterised query — value bound, not interpolated\n"
+                "cur.execute(\"SELECT * FROM users WHERE user_name=? \"\n"
+                "             \"AND password=?\", (user_name, password))\n"
+                "```\n"
+                "\n"
                 "Additionally: return a generic error page that never echoes the "
                 "query or DB internals, validate/type-check numeric inputs, and "
                 "run the DB account with least privilege (no FILE access, no "
@@ -334,8 +345,28 @@ def _detect_xss(candidate: dict) -> tuple[dict | None, int]:
                       "marker reflected verbatim (unescaped)\n"
                       + _poc_evidence(meta, r, XSS_MARKER,
                                      "marker reflected unescaped in response")),
-            remediation="Context-aware output encoding, a restrictive CSP, "
-                        "and safe DOM APIs; never echo raw user input.",
+            remediation=(
+                "Context-aware output encoding — escape user input for the "
+                "context it is written into (HTML body, attribute, JS), and "
+                "never echo raw user input into a page:\n"
+                "\n"
+                "```python\n"
+                "import html\n"
+                "\n"
+                "# before (vulnerable): value reflected into HTML without escaping\n"
+                "page = \"<div>Welcome, \" + user_name + \"</div>\"\n"
+                "\n"
+                "# after (safe): escape() encodes <, >, & and quotes as inert entities\n"
+                "page = \"<div>Welcome, \" + html.escape(user_name, quote=True) + \"</div>\"\n"
+                "```\n"
+                "\n"
+                "Additionally: send a restrictive CSP "
+                "(default-src 'self'; script-src 'self'; object-src 'none'; "
+                "base-uri 'self'), use safe DOM APIs (textContent — never "
+                "innerHTML with user data), and pair escaping with "
+                "parameterised queries so the same input cannot also break "
+                "the SQL layer."
+            ),
             references="https://owasp.org/www-community/attacks/xss/",
         ), 1
     return None, 1
