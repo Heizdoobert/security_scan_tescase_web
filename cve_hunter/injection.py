@@ -71,15 +71,23 @@ def _decode(b: bytes) -> str:
     return (b or b"").decode("utf-8", "replace")
 
 
-def _discover_forms(site: dict) -> list[dict]:
+def _discover_forms(site: dict, session=None) -> list[dict]:
     """Find candidate (url, method, param) form/parameter targets.
 
     Pure discovery — reads a bounded set of common pages (only 2xx responses
     count toward the budget), resolves form actions relative to the PAGE url
     (so DVWA-style /vulnerabilities/sqli/ + action=sqli.php resolves correctly),
     follows one level of redirect, and de-dupes. Bounded; never raises.
+
+    A14: when ``session`` is given, discovery requests flow through the
+    site's authenticated session (Scope 4); when a probed form declares a
+    hidden token input (``_token``, ``authenticity_token``, ``csrf``, or the
+    profile's ``csrf_field``), the candidate carries
+    ``token_field``/``token_value`` so the probe POST replays it (Scope 5).
     """
     import urllib.parse
+
+    from .session import TOKEN_FIELDS, find_token_value
 
     url = str(site.get("url") or "")
     if not url:
@@ -87,6 +95,13 @@ def _discover_forms(site: dict) -> list[dict]:
     base = url if url.endswith("/") else url + "/"
     candidates: list[dict] = []
     seen: set[tuple] = set()
+
+    def get(page: str) -> dict:
+        """One bounded GET through the session (when set) or plain transport."""
+        if session is not None:
+            r, _meta = session.request("GET", page, body_cap=256 * 1024)
+            return r
+        return _fetch(page, USER_AGENT, RECON_TIMEOUT, 256 * 1024)
 
     # prioritised page list — vuln-lab paths first, then common entry points
     pages = [
@@ -102,7 +117,7 @@ def _discover_forms(site: dict) -> list[dict]:
     for p in pages:
         if len(discovered) >= budget:
             break
-        r = _fetch(p, USER_AGENT, RECON_TIMEOUT, 256 * 1024)
+        r = get(p)
         if r.get("kind") != "http":
             continue
         status = r.get("status")
@@ -114,7 +129,7 @@ def _discover_forms(site: dict) -> list[dict]:
             if loc:
                 tgt = loc if loc.startswith("http") \
                     else urllib.parse.urljoin(p, loc)
-                rr = _fetch(tgt, USER_AGENT, RECON_TIMEOUT, 256 * 1024)
+                rr = get(tgt)
                 if rr.get("kind") == "http" and rr.get("status") in (200, 204):
                     discovered.append((tgt, _decode(rr.get("body", b"")), rr))
                     continue
@@ -123,8 +138,27 @@ def _discover_forms(site: dict) -> list[dict]:
             continue  # 404/5xx/empty: don't spend budget
         discovered.append((p, body, r))
 
+    # A14 Scope 5: the CSRF field precedence for this site's forms —
+    # the profile's explicit csrf_field first, then the well-known names.
+    token_order: list[str] = []
+    prof_csrf = (site.get("auth") or {}).get("csrf_field")
+    if prof_csrf and str(prof_csrf).strip():
+        token_order.append(str(prof_csrf).strip())
+    for f in TOKEN_FIELDS:
+        if f not in token_order:
+            token_order.append(f)
+
+    def token_in(window: str) -> tuple[str, str] | None:
+        """(field, value) of a declared hidden token input in ``window``."""
+        for field in token_order:
+            value = find_token_value(window, field)
+            if value is not None:
+                return field, value
+        return None
+
     for page_url, body, _r in discovered:
-        def consider(action: str, method: str, param: str) -> None:
+        def consider(action: str, method: str, param: str,
+                     tok: tuple[str, str] | None = None) -> None:
             if not param or not action:
                 return
             a = action if action.startswith("http") \
@@ -134,8 +168,11 @@ def _discover_forms(site: dict) -> list[dict]:
             if key in seen:
                 return
             seen.add(key)
-            candidates.append({"url": a, "method": method.upper() or "GET",
-                               "param": param})
+            cand = {"url": a, "method": method.upper() or "GET",
+                    "param": param}
+            if tok is not None:
+                cand["token_field"], cand["token_value"] = tok
+            candidates.append(cand)
 
         for m in FORM_RE.finditer(body):
             tag = m.group(0)
@@ -146,8 +183,9 @@ def _discover_forms(site: dict) -> list[dict]:
             names = INPUT_NAME_RE.findall(window)[:3]
             mm = METHOD_RE.search(tag)
             method = mm.group(1) if mm else "GET"
+            tok = token_in(window)  # A14: declared hidden token (if any)
             for nm in names:
-                consider(action or page_url, method, nm)
+                consider(action or page_url, method, nm, tok)
         # query-string links as GET candidates
         for href in A_HREF_RE.findall(body)[:4]:
             if "=" in href:
@@ -211,20 +249,33 @@ def _request(method: str, url: str, body: bytes | None = None) -> tuple[dict, di
         return {"kind": "transport_error", "reason": str(reason)[:160]}, meta
 
 
-def _probe_once(candidate: dict, value: str) -> tuple[dict, dict]:
+def _probe_once(candidate: dict, value: str, sess=None) -> tuple[dict, dict]:
     """Send one probe with ``candidate['param']`` = ``value`` (GET or form POST).
 
     Returns ``(response_dict, request_meta)`` — request_meta is what a bounty
     report needs to render an exact, replayable request.
+
+    A14: when ``sess`` is given the probe flows through the site's
+    authenticated session (the stored ``Cookie`` header is sent and recorded
+    in ``request_meta`` so the PoC stays replayable, Scope 6); a form that
+    declared a hidden token carries it in the POST body (Scope 5).
     """
     param = candidate["param"]
     method = (candidate.get("method") or "GET").upper()
     url = candidate["url"]
     if method == "POST":
-        body = f"{_urlenc(param)}={_urlenc(value)}".encode()
+        parts = [f"{_urlenc(param)}={_urlenc(value)}"]
+        tf = candidate.get("token_field")
+        if tf:
+            parts.append(f"{_urlenc(tf)}={_urlenc(candidate.get('token_value') or '')}")
+        body = "&".join(parts).encode()
+        if sess is not None:
+            return sess.request("POST", url, body=body)
         return _request("POST", url, body)
     sep = "&" if "?" in url else "?"
     full = f"{url}{sep}{_urlenc(param)}={_urlenc(value)}"
+    if sess is not None:
+        return sess.request("GET", full)
     return _request("GET", full)
 
 
@@ -234,13 +285,18 @@ def _urlenc(s: str) -> str:
 
 
 def _poc_evidence(meta: dict, resp: dict, value: str, note: str) -> str:
-    """Structured, replayable PoC block stored on the finding's evidence."""
+    """Structured, replayable PoC block stored on the finding's evidence.
+
+    A14 Scope 6: when the request carried a session ``Cookie`` header it is
+    included (``REQUEST_HEADER: Cookie: ...``) so a triager can replay the
+    exact authenticated request as-is.
+    """
     body = resp.get("body") or b""
     shown = body[:1200].decode("utf-8", "replace")
     lines = [
         f"REQUEST: {meta['method']} {meta['url']}",
     ]
-    for h in ("Content-Type", "User-Agent"):
+    for h in ("Content-Type", "User-Agent", "Cookie"):
         if h in meta["headers"]:
             lines.append(f"REQUEST_HEADER: {h}: {meta['headers'][h]}")
     if meta["body"]:
@@ -254,11 +310,21 @@ def _poc_evidence(meta: dict, resp: dict, value: str, note: str) -> str:
     return "\n".join(lines)
 
 
-def _detect_sql_i(candidate: dict, requests: list[int]) -> tuple[dict | None, int]:
+def _probe(candidate: dict, value: str, sess) -> tuple[dict, dict]:
+    """Dispatch a probe; the stateless path keeps the plain 2-arg
+    ``_probe_once(candidate, value)`` call (A13-compatible seam), the
+    authenticated path passes the session explicitly."""
+    if sess is None:
+        return _probe_once(candidate, value)
+    return _probe_once(candidate, value, sess)
+
+
+def _detect_sql_i(candidate: dict, requests: list[int],
+                  sess=None) -> tuple[dict | None, int]:
     import urllib.parse
     base_val = "1"
     try:
-        r_base, _meta_base = _probe_once(candidate, base_val)
+        r_base, _meta_base = _probe(candidate, base_val, sess)
     except Exception:
         return None, 1
     n = 1
@@ -267,7 +333,7 @@ def _detect_sql_i(candidate: dict, requests: list[int]) -> tuple[dict | None, in
     base_body = _decode(r_base.get("body", b"")).lower()
     # inject a single quote (detection only, read-only)
     try:
-        r_q, meta_q = _probe_once(candidate, "1'")
+        r_q, meta_q = _probe(candidate, "1'", sess)
         n += 1
     except Exception:
         return None, n
@@ -320,9 +386,9 @@ def _detect_sql_i(candidate: dict, requests: list[int]) -> tuple[dict | None, in
     return None, n
 
 
-def _detect_xss(candidate: dict) -> tuple[dict | None, int]:
+def _detect_xss(candidate: dict, sess=None) -> tuple[dict | None, int]:
     try:
-        r, meta = _probe_once(candidate, XSS_MARKER)
+        r, meta = _probe(candidate, XSS_MARKER, sess)
     except Exception:
         return None, 1
     if r.get("kind") != "http":
@@ -383,18 +449,22 @@ def _slug(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", str(s).lower()).strip("-")[:40] or "param"
 
 
-def run_injection(site: dict) -> tuple[int, list[dict], str]:
+def run_injection(site: dict, session=None) -> tuple[int, list[dict], str]:
     """Run detection-only injection probes (full permission only).
 
     Returns ``(request_count, findings, note)``. Performs ZERO requests when
     the gate denies (safe permission) — the caller enforces the gate, but this
     also self-checks and refuses to run under anything but 'full'.
+
+    A14: ``session`` (optional) — when given, discovery and every probe flow
+    through the site's authenticated session (Scope 4 + 6); ``None`` keeps the
+    plain stateless semantics.
     """
     decision = gate.Gate.check(site, "exploit_verify")
     if isinstance(decision, gate.Deny):
         return 0, [], f"gate deny: {decision.reason}"
 
-    candidates = _discover_forms(site)
+    candidates = _discover_forms(site, session)
     if not candidates:
         return 0, [], "no injectable form/parameter discovered"
 
@@ -405,7 +475,7 @@ def run_injection(site: dict) -> tuple[int, list[dict], str]:
         if budget <= 0:
             break
         # SQLi (up to 2 requests)
-        f, n = _detect_sql_i(c, [])
+        f, n = _detect_sql_i(c, [], session)
         requests += n
         budget -= n
         if f:
@@ -413,7 +483,7 @@ def run_injection(site: dict) -> tuple[int, list[dict], str]:
         if budget <= 0:
             break
         # XSS (1 request)
-        f2, n2 = _detect_xss(c)
+        f2, n2 = _detect_xss(c, session)
         requests += n2
         budget -= n2
         if f2:

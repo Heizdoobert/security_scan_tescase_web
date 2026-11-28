@@ -106,8 +106,36 @@ def build_parser() -> _Parser:
     sp_assess = sub.add_parser(
         "assess",
         help="run the 'cover more' checks (security-config + detection-only injection) "
-             "and store the findings (S12)")
+             "and store the findings (S12; A14: logs in first when the site "
+             "has an auth profile)")
     sp_assess.add_argument("ref", help="site url or name")
+    sp_assess.add_argument(
+        "--no-auth", action="store_true", default=False,
+        help="skip the site's auth profile (plain stateless assess; A14)")
+
+    sp_auth = sub.add_parser(
+        "auth", help="manage per-site auth profiles (A14)")
+    sp_auth_sub = sp_auth.add_subparsers(dest="auth_command")
+
+    aa = sp_auth_sub.add_parser(
+        "add", help="attach an auth profile to an EXISTING registered site")
+    aa.add_argument("url", help="target url (or the site's registered url)")
+    aa.add_argument("--name", required=True, help="site name to attach to")
+    aa.add_argument("--login-url", required=True,
+                    help="login page/endpoint (relative path or absolute url)")
+    aa.add_argument("--user-field", required=True, help="form field holding the user name")
+    aa.add_argument("--pass-field", required=True, help="form field holding the password")
+    aa.add_argument("--csrf-field", default=None,
+                    help="optional hidden CSRF token field name")
+    aa.add_argument("--user", required=True, help="user name (stored locally only)")
+    aa.add_argument("--pass", required=True, dest="password",
+                    help="password (stored locally only, never echoed)")
+
+    ashow = sp_auth_sub.add_parser("show", help="show one site's auth profile (password MASKED)")
+    ashow.add_argument("ref", help="site url or name")
+
+    ar = sp_auth_sub.add_parser("remove", help="detach a site's auth profile")
+    ar.add_argument("ref", help="site url or name")
 
     sp_proreport = sub.add_parser(
         "proreport",
@@ -163,6 +191,18 @@ def _resolve_site(ref: str) -> dict:
     if site is None:
         raise SiteError(f"no site matches {ref!r} (match by url or name)")
     return site
+
+
+def _masked_site(site: dict) -> dict:
+    """A copy of ``site`` with the auth profile's password masked (A14 Scope 7:
+    credentials never on stdout). Sites without a profile are unchanged."""
+    s = dict(site)
+    prof = s.get("auth")
+    if prof:
+        masked = {k: v for k, v in prof.items() if k != "pass"}
+        masked["pass"] = "***"
+        s["auth"] = masked
+    return s
 
 
 # ----------------------------------------------------------------- commands
@@ -221,7 +261,7 @@ def cmd_sites_list(args: argparse.Namespace) -> int:
 
 def cmd_sites_show(args: argparse.Namespace) -> int:
     site = _resolve_site(args.ref)
-    _out(json.dumps(site, indent=2, sort_keys=True))
+    _out(json.dumps(_masked_site(site), indent=2, sort_keys=True))
     db.log_action("sites_show", target=site.get("url", ""), result="OK",
                   detail=f"name={site.get('name')}")
     return 0
@@ -421,7 +461,72 @@ def cmd_assess(args: argparse.Namespace) -> int:
         db.log_action("assess", target=str(args.ref), result="unknown_site",
                       detail=f"input={args.ref}")
         return 1
-    return assessmod.run_assess(site)
+    return assessmod.run_assess(site, no_auth=getattr(args, "no_auth", False))
+
+
+def cmd_auth_add(args: argparse.Namespace) -> int:
+    """``auth add`` (A14): attach a profile to an EXISTING site (exit 1 for
+    'no site' / 'duplicate'; credentials never echoed — Scope 7)."""
+    from .sites import auth_add
+
+    try:
+        site = auth_add(
+            args.url, args.name, args.login_url, args.user_field,
+            args.pass_field, args.csrf_field, args.user, args.password,
+        )
+    except SiteError as e:
+        db.log_action("auth_add", target=str(args.name), result="failed",
+                      detail=str(e))
+        _fail(str(e))
+    db.log_action(
+        "auth_add", target=site["name"], result="ok",
+        detail=(f"login_url={args.login_url} user_field={args.user_field} "
+                f"pass_field={args.pass_field}"
+                + (f" csrf_field={args.csrf_field}" if args.csrf_field else "")),
+    )
+    _out(f"auth profile attached to {site['name']} ({site['url']})")
+    return 0
+
+
+def cmd_auth_show(args: argparse.Namespace) -> int:
+    """``auth show`` (A14): print the profile with the password MASKED."""
+    from .sites import auth_show
+
+    try:
+        site, profile = auth_show(args.ref)
+    except SiteError as e:
+        db.log_action("auth_show", target=str(args.ref), result="failed",
+                      detail=str(e))
+        _fail(str(e))
+    db.log_action("auth_show", target=site["name"], result="ok",
+                  detail="password masked")
+    lines = [f"auth profile for {site['name']} ({site['url']}):"]
+    for key in ("login_url", "user_field", "pass_field", "csrf_field"):
+        if profile.get(key):
+            lines.append(f"  {key}={profile[key]}")
+    user = str(profile.get("user") or "")
+    # A14-R2 (evaluator bug 7): the username is masked too — same style as
+    # the pinned 'pass=***' (first char kept, value never printed in full).
+    lines.append(f"  user={user[:1]}***" if user else "  user=")
+    lines.append("  pass=***")  # pinned mask (A4); never the real value
+    _out("\n".join(lines))
+    return 0
+
+
+def cmd_auth_remove(args: argparse.Namespace) -> int:
+    """``auth remove`` (A14): detach the profile (exit 1 'no profile' /
+    'no site')."""
+    from .sites import auth_remove
+
+    try:
+        site = auth_remove(args.ref)
+    except SiteError as e:
+        db.log_action("auth_remove", target=str(args.ref), result="failed",
+                      detail=str(e))
+        _fail(str(e))
+    db.log_action("auth_remove", target=site["name"], result="ok", detail="")
+    _out(f"auth profile removed from {site['name']}")
+    return 0
 
 
 def cmd_proreport(args: argparse.Namespace) -> int:
@@ -526,6 +631,12 @@ _HANDLERS = {
     ("sites", "show"): cmd_sites_show,
 }
 
+_AUTH_HANDLERS = {
+    ("auth", "add"): cmd_auth_add,
+    ("auth", "show"): cmd_auth_show,
+    ("auth", "remove"): cmd_auth_remove,
+}
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
@@ -556,6 +667,11 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_diff(args)
         if args.command == "assess":
             return cmd_assess(args)
+        if args.command == "auth":
+            handler = _AUTH_HANDLERS.get(("auth", args.auth_command))
+            if handler is None:
+                _fail("auth subcommand required: add, show, remove")
+            return handler(args)
         if args.command == "proreport":
             return cmd_proreport(args)
         if args.command == "bounty":

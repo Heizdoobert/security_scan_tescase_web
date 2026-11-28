@@ -154,3 +154,88 @@ def remove_site(ref: str) -> dict:
         raise SiteError(f"no site matches {ref!r} (match by url or name)")
     save_sites([s for s in sites if s is not site])
     return site
+
+
+# ------------------------------------------------------------------ A14: auth profiles
+#
+# Per-site auth profile (contracts/s14.md Scope 2) stored in sites.json as:
+#   {login_url, user_field, pass_field, csrf_field?, user, pass}
+# Credentials live ONLY in sites.json (local file) — never in stdout/stderr,
+# reports or audit rows (Scope 7); 'auth show' masks the password.
+
+def _build_profile(login_url: str, user_field: str, pass_field: str,
+                   csrf_field: str | None, user: str, password: str) -> dict:
+    """The pinned profile shape (csrf_field only when declared)."""
+    profile: dict[str, str] = {
+        "login_url": str(login_url).strip(),
+        "user_field": str(user_field).strip(),
+        "pass_field": str(pass_field).strip(),
+    }
+    if csrf_field is not None and str(csrf_field).strip():
+        profile["csrf_field"] = str(csrf_field).strip()
+    profile["user"] = str(user).strip()
+    profile["pass"] = str(password)
+    return profile
+
+
+def auth_add(url: Any, name: Any, login_url: Any, user_field: Any,
+             pass_field: Any, csrf_field: Any, user: Any, password: Any) -> dict:
+    """Attach an auth profile to an EXISTING registered site.
+
+    Unregistered site -> one-line 'no site' error (exit 1); an existing
+    profile on the site -> one-line 'duplicate' error (exit 1). Returns the
+    site entry (now carrying ``auth``). Never raises anything but SiteError.
+    """
+    sites = load_sites()
+    site = find_site(sites, str(url or "")) or find_site(sites, str(name or ""))
+    if site is None:
+        raise SiteError(
+            f"no site registered for {url} (or name {name!r}); add it first: "
+            "cve-hunter sites add <url> --name <n> --permission safe|full"
+        )
+    if site.get("auth"):
+        raise SiteError(f"duplicate auth profile for site '{site.get('name')}'")
+    for label, val in (
+        ("login_url", login_url),
+        ("user_field", user_field),
+        ("pass_field", pass_field),
+        ("user", user),
+        ("pass", password),
+    ):
+        if val is None or not str(val).strip():
+            raise SiteError(f"auth {label} is empty; pass a non-empty value")
+    site["auth"] = _build_profile(
+        str(login_url), str(user_field), str(pass_field),
+        csrf_field if csrf_field is not None else "",
+        str(user), str(password),
+    )
+    save_sites(sites)
+    return site
+
+
+def auth_show(ref: str) -> tuple[dict, dict]:
+    """The site + its auth profile. No profile -> 'no profile' (exit 1)."""
+    sites = load_sites()
+    site = find_site(sites, str(ref or ""))
+    if site is None:
+        raise SiteError(f"no site matches {ref!r} (match by url or name)")
+    profile = site.get("auth")
+    if not profile:
+        raise SiteError(
+            f"no profile on site '{site.get('name')}' "
+            "(add one: cve-hunter auth add <url> --name <n> ...)"
+        )
+    return site, profile
+
+
+def auth_remove(ref: str) -> dict:
+    """Detach the site's auth profile. No profile -> 'no profile' (exit 1)."""
+    sites = load_sites()
+    site = find_site(sites, str(ref or ""))
+    if site is None:
+        raise SiteError(f"no site matches {ref!r} (match by url or name)")
+    if not site.get("auth"):
+        raise SiteError(f"no profile on site '{site.get('name')}'")
+    del site["auth"]
+    save_sites(sites)
+    return site

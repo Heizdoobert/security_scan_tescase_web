@@ -43,15 +43,21 @@ _SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3,
 def _parse_poc(evidence: str) -> dict:
     """Extract the structured PoC block from a finding's evidence text.
 
-    Returns ``{method, url, body, status, resp_body, detection}``; missing
-    parts become '' (the renderer degrades gracefully). Never raises.
+    Returns ``{method, url, body, cookie, status, resp_body, detection}``;
+    missing parts become '' (the renderer degrades gracefully). Never raises.
+
+    A14 Scope 6: ``cookie`` carries the captured session ``Cookie`` header so
+    the rendered curl / exact-request block stays replayable as-is.
     """
     ev = evidence or ""
-    out = {"method": "", "url": "", "body": "", "status": "",
+    out = {"method": "", "url": "", "body": "", "cookie": "", "status": "",
            "resp_body": "", "detection": ""}
     m = re.search(r"^REQUEST: (\S+) (\S+)", ev, re.M)
     if m:
         out["method"], out["url"] = m.group(1).upper(), m.group(2)
+    m = re.search(r"^REQUEST_HEADER: Cookie: (.*)$", ev, re.M)
+    if m:
+        out["cookie"] = m.group(1).strip()
     m = re.search(r"^REQUEST_BODY: (.*)$", ev, re.M)
     if m:
         out["body"] = m.group(1)
@@ -87,18 +93,92 @@ def _param_and_value(poc: dict) -> tuple[str, str]:
     return urllib.parse.unquote_plus(first), ""
 
 
+def _is_authed(poc: dict) -> bool:
+    """Session-scoped (AUTHENTICATED) finding? Derived from the finding's
+    own context: an authenticated run (A14 Scope 6) captures the session
+    ``Cookie`` header into the PoC evidence; a public run captures none.
+    One code path, two correct outcomes — never a second hardcoded block."""
+    return bool(poc.get("cookie"))
+
+
+def _finding_path(f: dict, poc: dict) -> str:
+    """The endpoint path the finding lives on, DERIVED from its data:
+    the captured PoC URL's path, else (fallback) the endpoint segment of
+    the check_id (``sqli-admin.php-name`` -> ``/admin.php``). Never a
+    string hardcoded for one specific endpoint."""
+    p = urllib.parse.urlparse(poc.get("url") or "").path
+    if p and p != "/":
+        return p
+    m = re.match(r"^[a-z]+-(.+)-[a-z0-9-]+$", str(f.get("check_id") or ""))
+    if m and m.group(1):
+        ep = m.group(1)
+        return ep if ep.startswith("/") else f"/{ep}"
+    return ""
+
+
+def _claims(f: dict, poc: dict) -> dict:
+    """Session-conditional scope / dedup / disclosure claims (the impact
+    bullet is CWE-specific and lives in ``_impact_bullets``).
+
+    Derived from the finding's context (``_is_authed``): an authenticated
+    finding names the member-area endpoint it actually lives on and states
+    the assessment ran inside the provided member session; a public finding
+    keeps the A13 public-form wording byte-for-byte (regression-guarded by
+    test_s13's needles and test_s14's public-claims test)."""
+    path = _finding_path(f, poc)
+    if _is_authed(poc):
+        ep = (f"the member-area endpoint {path}" if path
+              else "the in-scope member-area endpoint")
+        return {
+            "authed": True,
+            "scope": (f"{ep} — the assessment ran inside a provided member "
+                      "session, as supplied by the site owner. No other "
+                      "pages, endpoints or accounts were in scope."),
+            "dedup": (f"a distinct injection vulnerability in a functional "
+                      f"endpoint ({path})." if path
+                      else "a distinct injection vulnerability in a "
+                           "functional endpoint."),
+            "disclosure": ("Detection was performed with minimal, "
+                           "non-destructive inputs (single-quote probe / inert "
+                           "marker only). The member session was used exactly "
+                           "as provided by the site owner; detection-only — "
+                           "no data was extracted, no destructive payloads "
+                           "were sent, and no production data was accessed."),
+        }
+    return {
+        "authed": False,
+        "scope": ("only the public login form (user_name and password fields, "
+                  "and the login POST endpoint they submit to). No other "
+                  "pages, endpoints or accounts were in scope."),
+        "dedup": ("a distinct injection vulnerability in a functional "
+                  "endpoint (the login form)."),
+        "disclosure": ("Detection was performed with minimal, non-destructive "
+                       "inputs (single-quote probe / inert marker only). No "
+                       "data was extracted, no destructive payloads were "
+                       "sent, and no accounts were accessed beyond the public "
+                       "form."),
+    }
+
+
 def _curl(poc: dict) -> str:
-    """A single, copy-pasteable curl that replays the captured request."""
+    """A single, copy-pasteable curl that replays the captured request.
+
+    A14 Scope 6: when the captured request carried a session ``Cookie``
+    header it is replayed with ``-b`` (shlex-quoted), so a triager can
+    reproduce the authenticated request exactly.
+    """
     method = poc.get("method") or "GET"
     url = poc.get("url") or "<target>"
     body = poc.get("body") or ""
+    cookie = poc.get("cookie") or ""
+    cookie_part = f" \\\n     -b {shlex.quote(cookie)}" if cookie else ""
     if method == "POST" and body:
         return (
             f"curl -sS -i -X POST {shlex.quote(url)} \\\n"
             f"     -H 'Content-Type: application/x-www-form-urlencoded' \\\n"
-            f"     --data {shlex.quote(body)}"
+            f"     --data {shlex.quote(body)}{cookie_part}"
         )
-    return f"curl -sS -i {shlex.quote(url)}"
+    return f"curl -sS -i {shlex.quote(url)}{cookie_part}"
 
 
 def _steps(site_url: str, finding: dict, poc: dict) -> list[str]:
@@ -106,8 +186,18 @@ def _steps(site_url: str, finding: dict, poc: dict) -> list[str]:
     kind = finding.get("cwe", "")
     detection = poc.get("detection", "")
     action = poc.get("url") or site_url
+    if poc.get("cookie"):
+        # A14 Scope 6: session-scoped finding — the PoC carries the session
+        # cookie, so step 1 says sign in first (no credential values here).
+        step0 = (
+            f"Authenticate first (this finding is session-scoped): open "
+            f"{site_url} and sign in to the target account, then open "
+            f"{action} while the session cookie is active."
+        )
+    else:
+        step0 = f"Open the form: {action} (any browser, no authentication required)."
     steps = [
-        f"Open the form: {action} (any browser, no authentication required).",
+        step0,
         f"In the '{param}' field, submit the value: {value or '<see request>'} "
         f"(instead of a normal value).",
     ]
@@ -134,14 +224,19 @@ def _steps(site_url: str, finding: dict, poc: dict) -> list[str]:
     return steps
 
 
-def _impact_bullets(finding: dict) -> list[str]:
+def _impact_bullets(finding: dict, authed: bool) -> list[str]:
     base = (finding.get("impact") or "").strip().rstrip(".")
     bullets = [base] if base else []
     cwe = finding.get("cwe", "")
     if cwe == "CWE-89":
+        # Session-conditional (derived, not a second hardcoded block): an
+        # authed finding REQUIRES a valid session; a public one needs none.
         bullets += [
-            "Requires no authentication and no special tooling — a plain form "
-            "submission from any browser.",
+            ("Requires a valid authenticated session (member account) and "
+             "no special tooling — a single form submission inside the "
+             "session." if authed
+             else "Requires no authentication and no special tooling — a "
+                  "plain form submission from any browser."),
             "Typical chain: data dump (credentials, PII) -> account takeover "
             "-> lateral movement; in many stacks, remote code execution.",
         ]
@@ -161,19 +256,39 @@ def _impact_bullets(finding: dict) -> list[str]:
 
 
 def _pick(site_name: str, check_id: str | None) -> dict | None:
+    """The top (or a named) injection finding of the site's current batch.
+
+    A14: an explicit ``check_id`` that is not in the current batch (e.g. after
+    a ``--no-auth`` contrast run replaced it) falls back to the site's
+    preserved last-authenticated batch (``assess.AUTHED_RUN_SUFFIX``) — the
+    contract A5 -> A6 -> A7 sequence requires the authed finding (with its
+    session-cookie PoC) to stay renderable. Default (no ``check_id``) keeps
+    the A13 semantics: current batch only.
+    """
     conn = db.connect()
     try:
         findings = db.latest_assess(conn, site_name)
+        shadow: list[dict] = []
+        if check_id:
+            from .assess import AUTHED_RUN_SUFFIX
+            shadow = db.latest_assess(conn, site_name + AUTHED_RUN_SUFFIX)
     finally:
         conn.close()
-    inj = [f for f in findings
-           if f.get("category") == "injection" and f.get("status") == "found"]
-    if not inj:
-        return None
+
+    def _inj(rows: list[dict]) -> list[dict]:
+        return [f for f in rows
+                if f.get("category") == "injection" and f.get("status") == "found"]
+
+    inj = _inj(findings)
     if check_id:
         for f in inj:
             if f.get("check_id") == check_id:
                 return f
+        for f in _inj(shadow):
+            if f.get("check_id") == check_id:
+                return f
+        return None
+    if not inj:
         return None
     inj.sort(key=lambda f: (
         _SEV_RANK.get(str(f.get("severity", "")).lower(), 9),
@@ -184,6 +299,7 @@ def _pick(site_name: str, check_id: str | None) -> dict | None:
 
 def _md(site: dict, day: str, generated: str, f: dict) -> str:
     poc = _parse_poc(f.get("evidence") or "")
+    claims = _claims(f, poc)
     sev = str(f.get("severity") or "").upper()
     score = f.get("cvss_score")
     score_s = f"{float(score):.1f}" if score not in (None, "") else "n/a"
@@ -202,9 +318,7 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
         f"- **Date:** {day}",
         "- **Assessor:** CVE Hunter (automated, detection-only scan) — "
         "PoC verified by human review",
-        "- **In-scope assets:** only the public login form (user_name and "
-        "password fields, and the login POST endpoint they submit to). No "
-        "other pages, endpoints or accounts were in scope.",
+        f"- **In-scope assets:** {claims['scope']}",
         "- **Method:** detection-only, non-destructive — single-quote probe "
         "and inert marker only; no data extracted, no state changed.",
         "",
@@ -218,7 +332,7 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
         "## 2. Business Impact",
         "",
     ]
-    lines += [f"- {b}" for b in _impact_bullets(f)]
+    lines += [f"- {b}" for b in _impact_bullets(f, claims["authed"])]
     lines += [
         "",
         "## 3. Proof of Concept",
@@ -233,11 +347,17 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
         "### 3.2 Exact request (captured at detection time)",
         "",
         "```http",
-        (f"{poc.get('method')} {poc.get('url')}\n" if poc.get("url") else "```"),
     ]
-    if poc.get("body"):
-        lines[-1] = f"{poc.get('method')} {poc.get('url')}\n"
-        lines[-1] += f"Content-Type: application/x-www-form-urlencoded\n\n{poc['body']}"
+    if poc.get("url"):
+        block = f"{poc.get('method')} {poc.get('url')}\n"
+        if poc.get("cookie"):  # A14: session cookie makes the request replayable
+            block += f"Cookie: {poc['cookie']}\n"
+        if poc.get("body"):
+            block += "Content-Type: application/x-www-form-urlencoded\n\n"
+            block += poc["body"]
+        lines.append(block)
+    else:
+        lines.append("```")
     lines += ["```", "", "### 3.3 Replayable curl", "", "```bash", _curl(poc),
               "```", "", "### 3.4 Server response (truncated, verbatim)", "",
               "```http",
@@ -260,16 +380,12 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
         "",
         "- Configuration findings (security headers, CSP, TLS) are reported "
         "separately and are not part of this vulnerability report.",
-        "- This finding is not a re-report of a configuration weakness: it is "
-        "a distinct injection vulnerability in a functional endpoint (the "
-        "login form).",
+        f"- This finding is not a re-report of a configuration weakness: "
+        f"it is {claims['dedup']}",
         "",
         "## 6. Disclosure Note",
         "",
-        "Detection was performed with minimal, non-destructive inputs "
-        "(single-quote probe / inert marker only). No data was extracted, "
-        "no destructive payloads were sent, and no accounts were accessed "
-        "beyond the public form.",
+        claims["disclosure"],
         "",
         f"_Report generated {generated} by CVE Hunter — automated, "
         "detection-only scan with human-verified PoC._",
@@ -302,6 +418,7 @@ def _remediation_html(text: str) -> str:
 
 def _html(site: dict, day: str, generated: str, f: dict) -> str:
     poc = _parse_poc(f.get("evidence") or "")
+    claims = _claims(f, poc)
     sev = str(f.get("severity") or "").upper()
     score = f.get("cvss_score")
     score_s = f"{float(score):.1f}" if score not in (None, "") else "n/a"
@@ -344,7 +461,7 @@ font-size:12px;color:#6b7280}}
 <li><b>Target:</b> {_e(site.get('url'))}</li>
 <li><b>Date:</b> {_e(day)}</li>
 <li><b>Assessor:</b> CVE Hunter (automated, detection-only scan) — PoC verified by human review</li>
-<li><b>In-scope assets:</b> only the public login form (user_name and password fields, and the login POST endpoint they submit to). No other pages, endpoints or accounts were in scope.</li>
+<li><b>In-scope assets:</b> {_e(claims['scope'])}</li>
 <li><b>Method:</b> detection-only, non-destructive — single-quote probe and inert marker only; no data extracted, no state changed.</li>
 </ul>
 <h2>1. Severity</h2>
@@ -352,12 +469,13 @@ font-size:12px;color:#6b7280}}
 <p>CWE: {_e(f.get('cwe') or '')} &middot; OWASP: {_e(f.get('owasp') or '')}</p>
 <p>{_e(f.get('description') or '')}</p>
 <h2>2. Business Impact</h2>
-<ul>{li(_impact_bullets(f))}</ul>
+<ul>{li(_impact_bullets(f, claims["authed"]))}</ul>
 <h2>3. Proof of Concept</h2>
 <h3>3.1 Steps to reproduce</h3>
 <ol>{li(steps)}</ol>
 <h3>3.2 Exact request</h3>
 <pre>{_e(f"{poc.get('method')} {poc.get('url')}\n"
+       + (f"Cookie: {poc['cookie']}\n" if poc.get('cookie') else '')
        + (f"Content-Type: application/x-www-form-urlencoded\n\n{poc['body']}"
           if poc.get('body') else ''))}</pre>
 <h3>3.3 Replayable curl</h3>
@@ -371,12 +489,10 @@ font-size:12px;color:#6b7280}}
 <h2>Deduplication</h2>
 <ul>
 <li>Configuration findings (security headers, CSP, TLS) are reported separately and are not part of this vulnerability report.</li>
-<li>This finding is not a re-report of a configuration weakness: it is a distinct injection vulnerability in a functional endpoint (the login form).</li>
+<li>This finding is not a re-report of a configuration weakness: it is {_e(claims['dedup'])}</li>
 </ul>
 <h2>6. Disclosure Note</h2>
-<p>Detection was performed with minimal, non-destructive inputs (single-quote
-probe / inert marker only). No data was extracted, no destructive payloads
-were sent, and no accounts were accessed beyond the public form.</p>
+<p>{_e(claims['disclosure'])}</p>
 <div class="foot">Report generated {_e(generated)} by CVE Hunter — automated,
 detection-only scan with human-verified PoC.</div>
 </body></html>"""

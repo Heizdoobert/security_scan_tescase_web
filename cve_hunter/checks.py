@@ -88,13 +88,17 @@ def _cookies(resp: dict) -> list[str]:
     return _hdrs_named(resp.get("headers", []), "set-cookie")
 
 
-def run_checks(site: dict) -> tuple[int, list[dict], str]:
+def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
     """Run the passive config checks against ``site``.
 
     Returns ``(request_count, findings, note)``. ``findings`` is the list of
     assess_runs dicts (both 'found' and 'not_applicable'). Failures are
     contained per-check; a transport error on the base fetch yields zero
     findings + a one-line note, never a traceback.
+
+    A14: ``session`` (optional) — when given, every request flows through the
+    site's authenticated session (stored ``Cookie`` header, ``Set-Cookie``
+    captured); when ``None`` the plain stateless transport is used (Scope 4).
     """
     url = str(site.get("url") or "")
     if not url:
@@ -102,11 +106,18 @@ def run_checks(site: dict) -> tuple[int, list[dict], str]:
     base = url if url.endswith("/") else url + "/"
     scheme = "https" if url.lower().startswith("https") else "http"
 
+    def fetch(fetch_url: str, cap: int) -> dict:
+        """One GET through the session (when set) or the plain transport."""
+        if session is not None:
+            r, _meta = session.request("GET", fetch_url, body_cap=cap)
+            return r
+        return _fetch(fetch_url, USER_AGENT, RECON_TIMEOUT, cap)
+
     requests = 0
     findings: list[dict] = []
 
-    # --- base response (shared by header/cookie/cors/disclosure checks) -----
-    r = _fetch(base, USER_AGENT, RECON_TIMEOUT, 512 * 1024)
+    # --- base response (shared by header/cookie/cors/disclosure checks) ----
+    r = fetch(base, 512 * 1024)
     requests += 1
     if r.get("kind") != "http":
         return requests, [_finding(
@@ -319,7 +330,7 @@ def run_checks(site: dict) -> tuple[int, list[dict], str]:
     sensitive_found = 0
     for path in _SENSITIVE_PATHS:
         p = base + path.lstrip("/")
-        pr = _fetch(p, USER_AGENT, RECON_TIMEOUT, 64 * 1024)
+        pr = fetch(p, 64 * 1024)
         requests += 1
         if pr.get("kind") == "http" and pr.get("status") == 200 and pr.get("body"):
             sensitive_found += 1
@@ -344,7 +355,7 @@ def run_checks(site: dict) -> tuple[int, list[dict], str]:
 
     # ---- 6. error handling / stack-trace leak ------------------------------
     err_path = base + "cve-hunter-probe-404-xyz"
-    er = _fetch(err_path, USER_AGENT, RECON_TIMEOUT, 128 * 1024)
+    er = fetch(err_path, 128 * 1024)
     requests += 1
     if er.get("kind") == "http" and er.get("status") in (404, 500, 502, 503):
         ebody = (er.get("body", b"") or b"").decode("utf-8", "replace").lower()
