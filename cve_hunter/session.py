@@ -268,10 +268,48 @@ class Session:
         return True, "ok"
 
 
+# ------------------------------------------------------------- A15: registry
+#
+# contracts/s15.md Scope 2: one cookie jar per (site, profile) — the A14
+# one-session-per-site rule generalized. ``get_session`` returns the stored
+# jar for that key (creating it on first use), so an assess run can hold
+# several logged-in members of the same site simultaneously (IDOR family);
+# ``clear_sessions`` resets the store (assess calls it at run start so a
+# fresh run never inherits a stale jar).
+
+_REGISTRY: dict[tuple[str, str], Session] = {}
+
+
+def _reg_key(site: dict, profile: str) -> tuple[str, str]:
+    ident = f"{site.get('url') or ''}|{site.get('name') or ''}"
+    return (ident, str(profile or "primary"))
+
+
+def get_session(site: dict, profile: str = "primary") -> Session:
+    """The site/profile's session (created on first use), from the registry.
+
+    Existing one-session callers (A14) pass a single profile and get the
+    same ``Session`` they built before — transparently keyed now.
+    """
+    key = _reg_key(site or {}, profile)
+    sess = _REGISTRY.get(key)
+    if sess is None:
+        sess = Session(site or {})
+        _REGISTRY[key] = sess
+    return sess
+
+
+def clear_sessions() -> None:
+    """Drop all stored session jars (one assess run = one fresh store)."""
+    _REGISTRY.clear()
+
+
 __all__ = [
     "Session",
     "DEFAULT_SUCCESS_MARKER",
     "TOKEN_FIELDS",
     "cookie_from_set_cookie",
     "find_token_value",
+    "get_session",
+    "clear_sessions",
 ]

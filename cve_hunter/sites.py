@@ -156,12 +156,76 @@ def remove_site(ref: str) -> dict:
     return site
 
 
-# ------------------------------------------------------------------ A14: auth profiles
+# ------------------------------------------------------------------ A14/A15: auth profiles
 #
-# Per-site auth profile (contracts/s14.md Scope 2) stored in sites.json as:
-#   {login_url, user_field, pass_field, csrf_field?, user, pass}
+# Per-site auth profiles stored in sites.json. Two readable shapes (Scope 1,
+# contracts/s15.md):
+#   A14 flat:   site['auth'] = {login_url, user_field, pass_field,
+#                               csrf_field?, user, pass}
+#   A15 multi:  site['auth'] = {'profiles': {name: {same profile shape}}}
+# Both stay readable everywhere (assess/bounty); the A14 flat shape is what
+# `auth add` WITHOUT --profile still writes (profile name 'primary'), so
+# A14 sites.json files and A14 CLI behaviour remain byte-compatible.
 # Credentials live ONLY in sites.json (local file) — never in stdout/stderr,
-# reports or audit rows (Scope 7); 'auth show' masks the password.
+# reports or audit rows (Scope 7); 'auth show' masks user + pass.
+
+#: profile name used when `auth add` omits --profile (pinned, contracts/s15.md)
+DEFAULT_PROFILE = "primary"
+
+
+def _is_profiles_shape(auth: Any) -> bool:
+    return isinstance(auth, dict) and isinstance(auth.get("profiles"), dict)
+
+
+def _is_flat_shape(auth: Any) -> bool:
+    return (
+        isinstance(auth, dict)
+        and not _is_profiles_shape(auth)
+        and "login_url" in auth
+    )
+
+
+def profile_map(site: dict) -> dict[str, dict]:
+    """Ordered ``{profile_name: profile}`` for BOTH storage shapes.
+
+    A14 flat profile is exposed under ``DEFAULT_PROFILE``; the A15 shape
+    keeps its registration order (insertion order = registration order,
+    which is the deterministic A/B order for the IDOR family). Empty dict
+    when the site has no auth block (or it is malformed). Never raises.
+    """
+    auth = site.get("auth") if isinstance(site, dict) else None
+    if _is_profiles_shape(auth):
+        return {
+            str(name): dict(prof)
+            for name, prof in auth["profiles"].items()
+            if isinstance(prof, dict)
+        }
+    if _is_flat_shape(auth):
+        return {DEFAULT_PROFILE: dict(auth)}
+    return {}
+
+
+def _store_profile(site: dict, name: str, profile: dict, explicit: bool) -> None:
+    """Attach ``profile`` under ``name`` in the right storage shape.
+
+    First profile on a site, added without --profile -> the A14 flat shape
+    (byte-compatible A14 sites.json). Everything else -> the profiles dict.
+    A pre-existing flat profile is lifted into the profiles dict together
+    with the new one (the flat profile keeps the name ``primary``).
+    """
+    if not site.get("auth"):
+        if explicit or name != DEFAULT_PROFILE:
+            site["auth"] = {"profiles": {name: profile}}
+        else:
+            site["auth"] = profile
+        return
+    if _is_profiles_shape(site["auth"]):
+        site["auth"]["profiles"][name] = profile
+        return
+    site["auth"] = {
+        "profiles": {DEFAULT_PROFILE: dict(site["auth"]), name: profile}
+    }
+
 
 def _build_profile(login_url: str, user_field: str, pass_field: str,
                    csrf_field: str | None, user: str, password: str) -> dict:
@@ -179,12 +243,16 @@ def _build_profile(login_url: str, user_field: str, pass_field: str,
 
 
 def auth_add(url: Any, name: Any, login_url: Any, user_field: Any,
-             pass_field: Any, csrf_field: Any, user: Any, password: Any) -> dict:
+             pass_field: Any, csrf_field: Any, user: Any, password: Any,
+             profile: Any = None) -> dict:
     """Attach an auth profile to an EXISTING registered site.
 
-    Unregistered site -> one-line 'no site' error (exit 1); an existing
-    profile on the site -> one-line 'duplicate' error (exit 1). Returns the
-    site entry (now carrying ``auth``). Never raises anything but SiteError.
+    A14: unregistered site -> 'no site' (exit 1); an existing profile under
+    the same name -> 'duplicate' (exit 1); ``profile`` omitted -> the A14
+    single-profile semantics with the pinned name ``primary``. A15 (Scope 1):
+    ``--profile <name>`` adds a NAMED profile; a site may carry several, in
+    registration order (the A/B order the IDOR family relies on). Returns
+    the site entry (now carrying ``auth``). Never raises but SiteError.
     """
     sites = load_sites()
     site = find_site(sites, str(url or "")) or find_site(sites, str(name or ""))
@@ -193,8 +261,17 @@ def auth_add(url: Any, name: Any, login_url: Any, user_field: Any,
             f"no site registered for {url} (or name {name!r}); add it first: "
             "cve-hunter sites add <url> --name <n> --permission safe|full"
         )
-    if site.get("auth"):
-        raise SiteError(f"duplicate auth profile for site '{site.get('name')}'")
+    profile_name = (
+        str(profile).strip() if profile is not None and str(profile).strip()
+        else DEFAULT_PROFILE
+    )
+    existing = profile_map(site)
+    if profile_name in existing:
+        raise SiteError(
+            f"duplicate profile '{profile_name}' on site '{site.get('name')}' "
+            f"(detach it first: cve-hunter auth remove {site.get('name')} "
+            f"--profile {profile_name})"
+        )
     for label, val in (
         ("login_url", login_url),
         ("user_field", user_field),
@@ -204,38 +281,71 @@ def auth_add(url: Any, name: Any, login_url: Any, user_field: Any,
     ):
         if val is None or not str(val).strip():
             raise SiteError(f"auth {label} is empty; pass a non-empty value")
-    site["auth"] = _build_profile(
-        str(login_url), str(user_field), str(pass_field),
-        csrf_field if csrf_field is not None else "",
-        str(user), str(password),
+    _store_profile(
+        site, profile_name,
+        _build_profile(
+            str(login_url), str(user_field), str(pass_field),
+            csrf_field if csrf_field is not None else "",
+            str(user), str(password),
+        ),
+        explicit=(profile is not None and bool(str(profile).strip())),
     )
     save_sites(sites)
     return site
 
 
-def auth_show(ref: str) -> tuple[dict, dict]:
-    """The site + its auth profile. No profile -> 'no profile' (exit 1)."""
+def auth_show(ref: str, profile: str | None = None) -> tuple[dict, list[tuple[str, dict]]]:
+    """The site + its auth profile(s), ordered by registration.
+
+    ``profile`` omitted -> ALL profiles (A14 single-profile sites yield the
+    one-profile list; a site with none -> 'no profile', exit 1).
+    ``profile`` given -> that one profile (unknown name -> 'no profile',
+    exit 1). Unregistered site -> 'no site' (exit 1).
+    """
     sites = load_sites()
     site = find_site(sites, str(ref or ""))
     if site is None:
         raise SiteError(f"no site matches {ref!r} (match by url or name)")
-    profile = site.get("auth")
-    if not profile:
+    profiles = profile_map(site)
+    if not profiles:
         raise SiteError(
             f"no profile on site '{site.get('name')}' "
             "(add one: cve-hunter auth add <url> --name <n> ...)"
         )
-    return site, profile
+    if profile is not None:
+        pname = str(profile).strip()
+        if pname not in profiles:
+            raise SiteError(
+                f"no profile '{pname}' on site '{site.get('name')}'"
+            )
+        profiles = {pname: profiles[pname]}
+    return site, list(profiles.items())
 
 
-def auth_remove(ref: str) -> dict:
-    """Detach the site's auth profile. No profile -> 'no profile' (exit 1)."""
+def auth_remove(ref: str, profile: str | None = None) -> dict:
+    """Detach one profile (``--profile <name>``) or ALL profiles (A14).
+
+    Unregistered site -> 'no site' (exit 1); no profile / unknown profile
+    name -> 'no profile' (exit 1). Detaching the last profile clears the
+    site's ``auth`` block entirely, so a repeat -> 'no profile' (A14).
+    """
     sites = load_sites()
     site = find_site(sites, str(ref or ""))
     if site is None:
         raise SiteError(f"no site matches {ref!r} (match by url or name)")
-    if not site.get("auth"):
+    profiles = profile_map(site)
+    if not profiles:
         raise SiteError(f"no profile on site '{site.get('name')}'")
-    del site["auth"]
+    if profile is None or not str(profile).strip():
+        del site["auth"]
+    else:
+        pname = str(profile).strip()
+        if pname not in profiles:
+            raise SiteError(f"no profile '{pname}' on site '{site.get('name')}'")
+        remaining = {k: v for k, v in profiles.items() if k != pname}
+        if remaining:
+            site["auth"] = {"profiles": remaining}
+        else:
+            del site["auth"]
     save_sites(sites)
     return site

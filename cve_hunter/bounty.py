@@ -39,6 +39,12 @@ from .sites import utc_now_iso
 _SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3,
              "info": 4, "informational": 4}
 
+#: A15: the session-marker lines an IDOR finding stores per member (written
+#: by ``idor.py`` as ``=== SESSION A (profile=<name>) ===``); their ABSENCE
+#: is exactly the A13/A14 single-PoC shape.
+_SESSION_MARK_RE = re.compile(
+    r"^=== SESSION (?P<who>[AB]) \(profile=(?P<name>.*?)\) ===$", re.M)
+
 
 def _parse_poc(evidence: str) -> dict:
     """Extract the structured PoC block from a finding's evidence text.
@@ -71,6 +77,30 @@ def _parse_poc(evidence: str) -> dict:
     m = re.search(r"^DETECTION: (.*)$", ev, re.M)
     if m:
         out["detection"] = m.group(1)
+    return out
+
+
+def _parse_sessions(evidence: str) -> list[dict]:
+    """The finding's session block(s), DERIVED from its evidence (A15).
+
+    A single-PoC finding (A13/A14 evidence, no session markers) yields ONE
+    entry (the exact ``_parse_poc`` result, ``profile=None``) — so the
+    single-session rendering path is unchanged (A14 byte-identical).
+    A dual-session IDOR finding (``idor.py``) carries one ``=== SESSION X
+    (profile=<name>) ===`` block per member; each block parses with the
+    SAME ``_parse_poc`` seam and gains its ``profile`` label. One code
+    path, derived from the finding's own context — never a hardcoded
+    second block (A14-R2 pattern, Scope 5 of contracts/s15.md)."""
+    ev = evidence or ""
+    marks = list(_SESSION_MARK_RE.finditer(ev))
+    if not marks:
+        return [dict(_parse_poc(ev), profile=None)]
+    out = []
+    for i, m in enumerate(marks):
+        chunk = ev[m.end(): marks[i + 1].start() if i + 1 < len(marks) else len(ev)]
+        out.append(dict(
+            _parse_poc(chunk),
+            profile=(m.group("name") or m.group("who")).strip()))
     return out
 
 
@@ -116,15 +146,47 @@ def _finding_path(f: dict, poc: dict) -> str:
     return ""
 
 
-def _claims(f: dict, poc: dict) -> dict:
-    """Session-conditional scope / dedup / disclosure claims (the impact
-    bullet is CWE-specific and lives in ``_impact_bullets``).
+def _claims(f: dict, sessions: list[dict]) -> dict:
+    """Session-conditional scope / dedup / disclosure claims.
 
-    Derived from the finding's context (``_is_authed``): an authenticated
-    finding names the member-area endpoint it actually lives on and states
-    the assessment ran inside the provided member session; a public finding
-    keeps the A13 public-form wording byte-for-byte (regression-guarded by
-    test_s13's needles and test_s14's public-claims test)."""
+    DERIVED from the finding's own context (A14-R2 pattern — one code path,
+    no hardcoded second block):
+
+    - dual-session (two session blocks in the evidence, each with its own
+      cookie, A15 Scope 5): the claims name BOTH provided member sessions
+      and the object endpoint, and attest the two-session detection method;
+    - single session with a cookie (A14): the member-session claims;
+    - single session, no cookie (A13 public): the exact A13 public-form
+      wording, byte-for-byte (regression-guarded by test_s13/test_s14).
+    """
+    dual = len(sessions) >= 2
+    if dual:
+        names = [
+            s.get("profile") or ("A" if i == 0 else "B")
+            for i, s in enumerate(sessions)
+        ]
+        path = _finding_path(f, sessions[0])
+        ep = (f"the member-area endpoint {path}" if path
+              else "the in-scope member-area endpoint")
+        return {
+            "authed": True,
+            "scope": (f"{ep} — the assessment ran inside two provided member "
+                      f"sessions (members {names[0]} and {names[1]}), as "
+                      "supplied by the site owner. No other pages, endpoints "
+                      "or accounts were in scope."),
+            "dedup": (f"a distinct broken-object-level-authorization "
+                      f"weakness (CWE-639) in a functional endpoint ({path})."
+                      if path
+                      else "a distinct broken-object-level-authorization "
+                           "weakness (CWE-639) in a functional endpoint."),
+            "disclosure": ("Detection used exactly the two provided member "
+                           "sessions, one bounded request per object "
+                           "reference (detection-only). No data was extracted "
+                           "beyond the objects the application itself "
+                           "returned; no destructive payloads were sent, and "
+                           "no records were created or modified."),
+        }
+    poc = sessions[0]
     path = _finding_path(f, poc)
     if _is_authed(poc):
         ep = (f"the member-area endpoint {path}" if path
@@ -224,6 +286,30 @@ def _steps(site_url: str, finding: dict, poc: dict) -> list[str]:
     return steps
 
 
+def _steps_dual(site_url: str, f: dict, sessions: list[dict]) -> list[str]:
+    """A15 (Scope 5): the IDOR reproduction steps, DERIVED from the two
+    session blocks in the finding's evidence (pinned sequence: login A ->
+    note object -> login B -> request A's object -> A's data returned).
+    No credential values ever appear here (Scope 6)."""
+    a = sessions[0].get("profile") or "member A"
+    b = sessions[1].get("profile") or "member B"
+    obj = sessions[0].get("url") or site_url
+    return [
+        (f"Sign in as member {a}: open {site_url} and log in with the first "
+         f"provided member account; capture the session cookie (curl 3.3, "
+         "block 1)."),
+        (f"Note the object: open {obj} as {a} — the response is {a}'s own "
+         "object (the 'owner: ...' line names the owning member)."),
+        (f"Sign in as member {b}: log in with the second provided account "
+         f"and capture {b}'s session cookie (curl 3.3, block 2)."),
+        (f"Request {a}'s object as {b}: open {obj} carrying only {b}'s "
+         "session cookie — nothing else changes."),
+        (f"Observe: the response is HTTP 200 and still carries {a}'s object "
+         f"(owner: {a}) — member {b} reads member {a}'s data, proving the "
+         "missing object-level authorization check (CWE-639)."),
+    ]
+
+
 def _impact_bullets(finding: dict, authed: bool) -> list[str]:
     base = (finding.get("impact") or "").strip().rstrip(".")
     bullets = [base] if base else []
@@ -252,6 +338,20 @@ def _impact_bullets(finding: dict, authed: bool) -> list[str]:
             "Full compromise of the host: read/write any file the service "
             "account can touch, pivot to the internal network.",
         ]
+    elif cwe == "CWE-639":
+        # A15 Scope 5: IDOR impact — derived from the finding's CWE, and the
+        # 'requires member sessions' bullet is session-conditional like the
+        # CWE-89 one (authed=True is derived from the session context).
+        bullets += [
+            ("Requires two ordinary member accounts (provided by the site "
+             "owner) and plain HTTP requests — no special tooling, no "
+             "privilege escalation." if authed
+             else "Requires two ordinary accounts and plain HTTP requests — "
+                  "no special tooling, no privilege escalation."),
+            "The identifier is the only gate: sequential enumeration exports "
+            "other members' records — PII, invoices, payment data — at scale, "
+            "enabling fraud, extortion and account-level compromise.",
+        ]
     return bullets
 
 
@@ -264,6 +364,10 @@ def _pick(site_name: str, check_id: str | None) -> dict | None:
     contract A5 -> A6 -> A7 sequence requires the authed finding (with its
     session-cookie PoC) to stay renderable. Default (no ``check_id``) keeps
     the A13 semantics: current batch only.
+
+    A15 (Scope 3+5): the named-check path also resolves category ``idor``
+    findings (``--check idor-...``), including from the preserved batch; the
+    default top-finding path stays injection-only (A13/A14 byte-identical).
     """
     conn = db.connect()
     try:
@@ -279,12 +383,20 @@ def _pick(site_name: str, check_id: str | None) -> dict | None:
         return [f for f in rows
                 if f.get("category") == "injection" and f.get("status") == "found"]
 
+    def _named(rows: list[dict]) -> list[dict]:
+        """Named-check path (A15 Scope 3): the explicit ``--check`` id may
+        resolve an injection OR an idor finding — both families render
+        through the same bounty engine."""
+        return [f for f in rows
+                if f.get("category") in ("injection", "idor")
+                and f.get("status") == "found"]
+
     inj = _inj(findings)
     if check_id:
-        for f in inj:
+        for f in _named(findings):
             if f.get("check_id") == check_id:
                 return f
-        for f in _inj(shadow):
+        for f in _named(shadow):
             if f.get("check_id") == check_id:
                 return f
         return None
@@ -297,12 +409,26 @@ def _pick(site_name: str, check_id: str | None) -> dict | None:
     return inj[0]
 
 
+def _poc_http_block(poc: dict) -> str:
+    """The exact-request body for ONE session's PoC (A13/A14 shape)."""
+    block = f"{poc.get('method')} {poc.get('url')}\n"
+    if poc.get("cookie"):
+        block += f"Cookie: {poc['cookie']}\n"
+    if poc.get("body"):
+        block += "Content-Type: application/x-www-form-urlencoded\n\n"
+        block += poc["body"]
+    return block
+
+
 def _md(site: dict, day: str, generated: str, f: dict) -> str:
-    poc = _parse_poc(f.get("evidence") or "")
-    claims = _claims(f, poc)
+    sessions = _parse_sessions(f.get("evidence") or "")
+    dual = len(sessions) >= 2          # A15: two members' PoC blocks
+    poc = sessions[0]
+    claims = _claims(f, sessions)
     sev = str(f.get("severity") or "").upper()
     score = f.get("cvss_score")
     score_s = f"{float(score):.1f}" if score not in (None, "") else "n/a"
+    site_url = str(site.get("url") or "")
     lines = [
         f"# [{sev}] {f.get('title') or 'Vulnerability'} — {site.get('url')}",
         "",
@@ -341,37 +467,69 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
         "",
     ]
     lines += [f"{i}. {s}" for i, s in enumerate(
-        _steps(str(site.get("url") or ""), f, poc), 1)]
-    lines += [
-        "",
-        "### 3.2 Exact request (captured at detection time)",
-        "",
-        "```http",
-    ]
-    if poc.get("url"):
-        block = f"{poc.get('method')} {poc.get('url')}\n"
-        if poc.get("cookie"):  # A14: session cookie makes the request replayable
-            block += f"Cookie: {poc['cookie']}\n"
-        if poc.get("body"):
-            block += "Content-Type: application/x-www-form-urlencoded\n\n"
-            block += poc["body"]
-        lines.append(block)
+        _steps_dual(site_url, f, sessions) if dual else _steps(site_url, f, poc), 1)]
+    if dual:
+        # A15 Scope 5: exact request + response per member session, each
+        # with its own cookie (derived — the single-session path below is
+        # the untouched A13/A14 rendering).
+        lines += ["", "### 3.2 Exact requests (captured at detection time)"]
+        for i, s in enumerate(sessions, 1):
+            lines += [
+                "",
+                f"#### Session {i} — {s.get('profile') or 'member ' + str(i)}",
+                "",
+                "```http",
+            ]
+            if s.get("url"):
+                lines.append(_poc_http_block(s))
+            lines += ["```"]
+        lines += ["", "### 3.3 Replayable curls (one per session)",
+                  "", "```bash"]
+        for i, s in enumerate(sessions):
+            if i:
+                lines += ["", f"# as {s.get('profile') or 'member ' + str(i + 1)}"]
+            lines.append(_curl(s))
+        lines += ["```", "",
+                  "### 3.4 Server responses (truncated, verbatim)"]
+        for i, s in enumerate(sessions, 1):
+            lines += [
+                "",
+                f"#### {s.get('profile') or 'member ' + str(i)}",
+                "",
+                "```http",
+                f"HTTP/1.1 {s.get('status') or '?'}\n",
+                (s.get("resp_body") or "(no body captured)")[:1200],
+                "```",
+            ]
+        lines += ["", "## 4. Remediation", ""]
     else:
-        lines.append("```")
-    lines += ["```", "", "### 3.3 Replayable curl", "", "```bash", _curl(poc),
-              "```", "", "### 3.4 Server response (truncated, verbatim)", "",
-              "```http",
-              f"HTTP/1.1 {poc.get('status') or '?'}\n",
-              (poc.get("resp_body") or "(no body captured)")[:1200],
-              "```",
-              "",
-              "## 4. Remediation",
-              "",
-              f.get("remediation") or "Apply the standard remediation for this "
-              "vulnerability class.",
-              "",
-              "## 5. References",
-              "",
+        lines += [
+            "",
+            "### 3.2 Exact request (captured at detection time)",
+            "",
+            "```http",
+        ]
+        if poc.get("url"):
+            lines.append(_poc_http_block(poc))
+        else:
+            lines.append("```")
+        lines += ["```", "", "### 3.3 Replayable curl", "", "```bash",
+                  _curl(poc),
+                  "```", "", "### 3.4 Server response (truncated, verbatim)",
+                  "",
+                  "```http",
+                  f"HTTP/1.1 {poc.get('status') or '?'}\n",
+                  (poc.get("resp_body") or "(no body captured)")[:1200],
+                  "```",
+                  "",
+                  "## 4. Remediation",
+                  ""]
+    lines += [
+        f.get("remediation") or "Apply the standard remediation for this "
+        "vulnerability class.",
+        "",
+        "## 5. References",
+        "",
     ]
     lines += [f"- {u}" for u in (f.get("references") or "").split("; ") if u.strip()]
     lines += [
@@ -416,9 +574,62 @@ def _remediation_html(text: str) -> str:
     return "".join(out)
 
 
+def _poc_section_html(f: dict, sessions: list[dict]) -> str:
+    """HTML sections 3.2–3.4 (derived from the finding's session blocks).
+
+    Single session: the exact A13/A14 markup, byte-for-byte. Dual sessions
+    (A15 Scope 5): one exact-request block, one per-session curl and one
+    per-session response — all in ``<pre>`` (never a literal ``` fence).
+    """
+    if len(sessions) < 2:
+        poc = sessions[0]
+        # The exact A13/A14 markup, byte-for-byte (template-identical): the
+        # \n separators match the original _html template lines.
+        return (
+            "<h3>3.2 Exact request</h3>\n"
+            "<pre>" + _e(
+                f"{poc.get('method')} {poc.get('url')}\n"
+                + (f"Cookie: {poc['cookie']}\n" if poc.get("cookie") else "")
+                + (f"Content-Type: application/x-www-form-urlencoded\n\n"
+                   f"{poc['body']}" if poc.get("body") else "")
+            ) + "</pre>\n"
+            "<h3>3.3 Replayable curl</h3>\n"
+            "<pre>" + _e(_curl(poc)) + "</pre>\n"
+            "<h3>3.4 Server response (truncated)</h3>\n"
+            "<pre>" + _e(f"HTTP/1.1 {poc.get('status') or '?'}\n")
+            + _e((poc.get("resp_body") or "(no body captured)")[:1200])
+            + "</pre>"
+        )
+    h = "<h3>3.2 Exact requests</h3>"
+    for i, s in enumerate(sessions, 1):
+        h += (f"<h4>Session {i} — {_e(s.get('profile') or 'member ' + str(i))}</h4>"
+              "<pre>" + _e(
+                  f"{s.get('method')} {s.get('url')}\n"
+                  + (f"Cookie: {s['cookie']}\n" if s.get("cookie") else "")
+                  + (f"Content-Type: application/x-www-form-urlencoded\n\n"
+                     f"{s['body']}" if s.get("body") else "")
+              ) + "</pre>")
+    h += ("<h3>3.3 Replayable curls (one per session)</h3><pre>"
+          + "\n\n".join(
+              (f"# as {s.get('profile') or 'member ' + str(i + 1)}\n" if i else "")
+              + _e(_curl(s))
+              for i, s in enumerate(sessions)
+          )
+          + "</pre>")
+    h += "<h3>3.4 Server responses (truncated)</h3>"
+    for i, s in enumerate(sessions, 1):
+        h += (f"<h4>{_e(s.get('profile') or 'member ' + str(i))}</h4><pre>"
+              + _e(f"HTTP/1.1 {s.get('status') or '?'}\n")
+              + _e((s.get("resp_body") or "(no body captured)")[:1200])
+              + "</pre>")
+    return h
+
+
 def _html(site: dict, day: str, generated: str, f: dict) -> str:
-    poc = _parse_poc(f.get("evidence") or "")
-    claims = _claims(f, poc)
+    sessions = _parse_sessions(f.get("evidence") or "")
+    dual = len(sessions) >= 2          # A15: two members' PoC blocks
+    poc = sessions[0]
+    claims = _claims(f, sessions)
     sev = str(f.get("severity") or "").upper()
     score = f.get("cvss_score")
     score_s = f"{float(score):.1f}" if score not in (None, "") else "n/a"
@@ -428,7 +639,9 @@ def _html(site: dict, day: str, generated: str, f: dict) -> str:
     def li(items):
         return "".join(f"<li>{_e(x)}</li>" for x in items)
 
-    steps = _steps(str(site.get("url") or ""), f, poc)
+    site_url = str(site.get("url") or "")
+    steps = _steps_dual(site_url, f, sessions) if dual else _steps(site_url, f, poc)
+    poc_section = _poc_section_html(f, sessions)
     h = f"""<!doctype html><html><head><meta charset="utf-8">
 <title>{_e(f.get('title') or 'Vulnerability')}</title>
 <style>
@@ -473,15 +686,7 @@ font-size:12px;color:#6b7280}}
 <h2>3. Proof of Concept</h2>
 <h3>3.1 Steps to reproduce</h3>
 <ol>{li(steps)}</ol>
-<h3>3.2 Exact request</h3>
-<pre>{_e(f"{poc.get('method')} {poc.get('url')}\n"
-       + (f"Cookie: {poc['cookie']}\n" if poc.get('cookie') else '')
-       + (f"Content-Type: application/x-www-form-urlencoded\n\n{poc['body']}"
-          if poc.get('body') else ''))}</pre>
-<h3>3.3 Replayable curl</h3>
-<pre>{_e(_curl(poc))}</pre>
-<h3>3.4 Server response (truncated)</h3>
-<pre>{_e(f"HTTP/1.1 {poc.get('status') or '?'}\n")}{_e((poc.get('resp_body') or '(no body captured)')[:1200])}</pre>
+{poc_section}
 <h2>4. Remediation</h2>
 {_remediation_html(f.get('remediation') or 'Apply the standard remediation for this vulnerability class.')}
 <h2>5. References</h2>

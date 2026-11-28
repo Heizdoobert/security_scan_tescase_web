@@ -1,72 +1,69 @@
 """``cve-hunter assess`` — run the "cover more" checks and store the findings.
 
-Orchestrates the two S12 check families against a site:
+Orchestrates the S12 check families plus the A15 IDOR family against a site:
 
 - **config** (security-configuration baseline) — passive/safe, runs under the
   ``recon`` probe class (safe + full).
 - **injection** (detection-only SQLi/XSS/cmd-inj) — active, runs only when the
   gate allows ``exploit_verify`` (permission ``full``); under ``safe`` it is
   skipped with zero requests.
+- **idor** (A15, contracts/s15.md Scope 3+4) — dual-session IDOR/BOLA,
+  opt-in via ``--idor``: runs ONLY when the flag is set, ``>=2`` profiles are
+  attached, permission is ``full`` and ``--no-auth`` is NOT set. All profiles
+  log in BEFORE any probe (fail-closed); the family stores one finding per
+  vulnerable endpoint. Without those conditions the family is SKIPPED with a
+  one-line note, exit 0, zero idor-* findings — A14 behaviour byte-identical.
 
 The combined findings replace the site's current assessment in ``assess_runs``
-(the latest run is authoritative), one audit row is written, and a compact
-summary is printed. No tracebacks on any failure path (spec F15).
-
-A14 (contracts/s14.md Scope 4): when the site carries an auth profile, the
-assess run FIRST logs in through the site's session (``session.Session``) and
-then EVERY subsequent request (form discovery, config checks, injection
-probes) flows through that session — carrying the stored ``Cookie`` header.
-**FAIL-CLOSED**: login failure -> assess exits 1 with ``login failed:
-<reason>``, no traceback, and ZERO findings stored (no silent unauthed run).
-``--no-auth`` skips the profile entirely (plain stateless assess semantics).
+(the latest run is authoritative); an authenticated run additionally
+preserves its batch under ``<site>:authed`` (A14 A5/A6/A7 mechanism —
+contract A7 relies on it for ``bounty --check idor-...`` after an A6
+``--no-auth`` contrast run). One ``assess`` audit row per run, one
+``auth_login`` row per profile (``result='ok'/'failed'``, ``detail`` carries
+``profile=<name>`` and never a credential value), and — only on a SUCCESSFUL
+IDOR run — one ``idor_run`` row (``result='ok'``). Fail-closed login failure
+writes NO ``idor_run`` row: the IDOR family never ran (contract A8).
+No tracebacks on any failure path (spec F15).
 """
 from __future__ import annotations
 
 from . import db, gate
-from .sites import utc_now_iso
+from .sites import profile_map, utc_now_iso
 
 
 #: A14: the site's LAST AUTHENTICATED assess batch is additionally preserved
 #: under ``<site>:authed`` (assess_runs) — role: after a ``--no-auth``
 #: contrast run replaces the site's current assessment (contract A6),
 #: ``bounty --check`` (contract A7) must still be able to render the authed
-#: finding, INCLUDING its session-cookie PoC, from the preserved authed
-#: batch. A test asserts this (tests/test_s14.py).
+#: finding (A15: including ``idor-*`` findings, with both sessions' PoC)
+#: from the preserved authed batch. A test asserts this (tests/test_s14.py,
+#: tests/test_s15.py).
 AUTHED_RUN_SUFFIX = ":authed"
 
 
-def _login_failed(site: dict, name: str, profile: dict, reason: str) -> int:
-    """Fail-closed login failure (A14): exit 1, no findings, clean audit rows.
-
-    ``reason`` is the session's fixed-vocabulary phrase — it never contains
-    credential values (Scope 7), so it is safe to print and to audit.
-    """
-    print(f"login failed: {reason}", flush=True)
-    db.log_action(
-        "auth_login",
-        target=name,
-        result="failed",
-        detail=f"login_url={profile.get('login_url')} reason={reason}",
-    )
-    db.log_action(
-        "assess",
-        target=name,
-        result="login_failed",
-        detail=f"login failed: {reason} (fail-closed; no findings stored)",
-    )
-    return 1
+def _profile_reason(pname: str, reason: str) -> str:
+    """The pinned fail-closed message: ``login failed: <profile>: <reason>``
+    (A15 Scope 3). ``reason`` is the session's fixed-vocabulary phrase — it
+    never contains credential values (Scope 7), so it is safe to print and
+    to audit. A14 single-profile runs keep the exact phrase shape
+    (profile name = 'primary')."""
+    return f"login failed: {pname}: {reason}"
 
 
-def run_assess(site: dict, no_auth: bool = False) -> int:
-    """Run config + injection checks for ``site`` and persist the findings.
+def run_assess(site: dict, no_auth: bool = False, idor: bool = False) -> int:
+    """Run config + injection (+ IDOR when eligible) and persist findings.
 
-    Exit 0 assessment stored (even if zero findings), 1 no url / hard failure
-    / **login failure (A14 fail-closed)**, 2 gate DENY. Exactly one
-    ``action='assess'`` audit row (plus the ``auth_login`` row when a profile
-    is used). The injection family is self-gated to ``full`` (zero requests
-    under ``safe``). With ``no_auth`` the profile (if any) is skipped.
+    Exit 0 assessment stored (even if zero findings), 1 no url / hard
+    failure / **login failure (fail-closed)**, 2 gate DENY. Audit rows:
+    exactly one ``action='assess```` row plus one ``auth_login`` row per
+    profile used, and one ``idor_run`` row ONLY when the IDOR family
+    actually ran successfully. ``no_auth`` skips all profiles (plain
+    stateless semantics — the IDOR family's pinned skip path); ``idor``
+    opts the family in (it is skipped, with a one-line note, when <2
+    profiles, permission != full, or --no-auth).
     """
     from . import checks, injection, session as sessionmod
+    from .idor import run_idor
 
     name = str(site.get("name") or "")
     url = str(site.get("url") or "")
@@ -82,32 +79,71 @@ def run_assess(site: dict, no_auth: bool = False) -> int:
                       detail=f"config; {decision.reason}")
         return 2
 
-    # --- A14: authenticate BEFORE any probe/check (fail-closed) -----------
-    profile = None if no_auth else (site.get("auth") or None)
-    sess = None
+    # --- profiles (A14 flat shape AND A15 multi-profile shape) ----------
+    sessionmod.clear_sessions()  # one assess run = one fresh session store
+    profiles: dict[str, dict] = {} if no_auth else profile_map(site)
+
+    # --- IDOR eligibility (A15 Scope 3): opt-in, >=2 profiles, full -----
+    idor_gate = gate.Gate.check(site, "exploit_verify")
+    idor_eligible = (
+        idor
+        and not no_auth
+        and len(profiles) >= 2
+        and isinstance(idor_gate, gate.Allow)
+    )
+    idor_skip = ""
+    if idor and not idor_eligible:
+        if no_auth:
+            idor_skip = "skipped (--no-auth: plain stateless run, no login)"
+        elif len(profiles) < 2:
+            idor_skip = "skipped (needs >=2 profiles)"
+        elif isinstance(idor_gate, gate.Deny):
+            idor_skip = f"skipped (gate: {idor_gate.reason})"
+        else:
+            idor_skip = "skipped"
+
+    # --- authenticate ALL profiles BEFORE any probe (fail-closed) -------
+    sessions: dict[str, object] = {}
     auth_note = "plain"
-    if profile:
-        sess = sessionmod.Session(site)
-        ok, reason = sess.login(profile)
-        if not ok:
-            return _login_failed(site, name, profile, reason)
-        db.log_action(
-            "auth_login",
-            target=name,
-            result="ok",
-            detail=f"login_url={profile.get('login_url')} cookies={len(sess.cookies)}",
-        )
-        auth_note = "ok"
+    if profiles:
+        for pname, prof in profiles.items():
+            sess = sessionmod.get_session(site, pname)
+            ok, reason = sess.login(prof)
+            if not ok:
+                # A15 Scope 3: exit 1, NO findings stored, NO idor_run row.
+                msg = _profile_reason(pname, reason)
+                print(msg, flush=True)
+                db.log_action(
+                    "auth_login", target=name, result="failed",
+                    detail=(f"profile={pname} "
+                            f"login_url={prof.get('login_url')} reason={reason}"),
+                )
+                db.log_action(
+                    "assess", target=name, result="login_failed",
+                    detail=f"{msg} (fail-closed; no findings stored)",
+                )
+                return 1
+            db.log_action(
+                "auth_login", target=name, result="ok",
+                detail=(f"profile={pname} login_url={prof.get('login_url')} "
+                        f"cookies={len(sess.cookies)}"),
+            )
+            sessions[pname] = sess
+        auth_note = "ok" if len(sessions) == 1 else f"ok ({len(sessions)} profiles)"
+
+    # config + injection run through the FIRST profile's session (A14: the
+    # site's one session; A15: member A's session — deterministic).
+    sess = next(iter(sessions.values()), None)
 
     findings: list[dict] = []
     requests = 0
 
-    # --- config (safe + full) — through the session when authenticated -----
+    # --- config (safe + full) — through the session when authenticated ---
     n_req, cfg_findings, cfg_note = checks.run_checks(site, session=sess)
     requests += n_req
     findings.extend(cfg_findings)
 
-    # --- injection (full only; self-gated inside run_injection) ------------
+    # --- injection (full only; self-gated inside run_injection) ---------
     inj_decision = gate.Gate.check(site, "exploit_verify")
     inj_note = "skipped (safe permission)" if isinstance(inj_decision, gate.Deny) \
         else "ran"
@@ -116,30 +152,52 @@ def run_assess(site: dict, no_auth: bool = False) -> int:
         requests += n_req2
         findings.extend(inj_findings)
 
+    # --- idor (A15 Scope 3+4) — dual-session, only when eligible --------
+    idor_note = ""
+    if idor_eligible and len(sessions) >= 2:
+        members = [
+            (pname, profiles[pname], sessions[pname]) for pname in profiles
+        ]
+        n_req3, idor_findings, idor_note = run_idor(site, members)
+        requests += n_req3
+        findings.extend(idor_findings)
+        db.log_action(
+            "idor_run", target=name, result="ok",
+            detail=(f"profiles={len(members)} requests={n_req3} "
+                    f"findings={len(idor_findings)}"),
+        )
+
     created = utc_now_iso()
     conn = db.connect()
     try:
         stored = db.replace_assess(conn, name, findings, created)
         if sess is not None:
             # A14: keep the last authed batch retrievable for `bounty --check`
-            # even after a later --no-auth run replaces the current batch.
+            # even after a later --no-auth run replaces the current batch
+            # (A15: the same preserved batch carries idor-* findings).
             db.replace_assess(conn, name + AUTHED_RUN_SUFFIX, findings, created)
     finally:
         conn.close()
 
     found = sum(1 for f in findings if f.get("status") == "found")
     na = sum(1 for f in findings if f.get("status") != "found")
+    idor_part = ""
+    if idor:  # --idor requested -> one-line note (ran or skipped); A14 line
+        idor_part = f" idor={idor_note if idor_eligible else idor_skip}"
     print(
         f"ASSESS {name}: findings={stored} (found={found} n/a={na}) "
-        f"requests={requests} config={cfg_note}; injection={inj_note} auth={auth_note}",
+        f"requests={requests} config={cfg_note}; injection={inj_note} "
+        f"auth={auth_note}{idor_part}",
         flush=True,
     )
     db.log_action(
         "assess", target=name, result="stored",
         detail=(f"stored={stored} found={found} requests={requests} "
-                f"config={cfg_note}; injection={inj_note} auth={auth_note}"),
+                f"config={cfg_note}; injection={inj_note} auth={auth_note}"
+                + (f"; idor={idor_note if idor_eligible else idor_skip}"
+                   if idor else "")),
     )
     return 0
 
 
-__all__ = ["run_assess"]
+__all__ = ["run_assess", "AUTHED_RUN_SUFFIX"]
