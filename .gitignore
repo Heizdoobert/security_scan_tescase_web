@@ -40,4 +40,5 @@ thoughts/
 .opencode/
 .superpowers/
 references/
-docs/
+docs/*
+!docs/cve_hunter/
