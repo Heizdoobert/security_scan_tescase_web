@@ -201,6 +201,35 @@ CREATE TABLE IF NOT EXISTS run_snapshots (
 );
 
 CREATE INDEX IF NOT EXISTS idx_run_snapshots_site ON run_snapshots (site, snapshot_id);
+
+-- assess_runs (S12): the "cover more" assessment findings — security-config
+-- checks + detection-only injection probes. The site's CURRENT assessment is
+-- authoritative: a new `assess` run replaces the previous one for that site
+-- (delete-then-insert), so the professional report always reflects the latest
+-- state. Severity is the pinned display set; status marks found vs
+-- not_applicable (a check that did not apply, e.g. TLS on a plain-HTTP site).
+CREATE TABLE IF NOT EXISTS assess_runs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    site         TEXT NOT NULL,
+    category     TEXT NOT NULL,
+    check_id     TEXT NOT NULL,
+    title        TEXT NOT NULL,
+    severity     TEXT NOT NULL,
+    cvss_score   REAL,
+    cvss_vector  TEXT NOT NULL DEFAULT '',
+    cwe          TEXT NOT NULL DEFAULT '',
+    owasp        TEXT NOT NULL DEFAULT '',
+    description  TEXT NOT NULL DEFAULT '',
+    impact       TEXT NOT NULL DEFAULT '',
+    evidence     TEXT NOT NULL DEFAULT '',
+    remediation  TEXT NOT NULL DEFAULT '',
+    "references" TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'found',
+    created_at   TEXT NOT NULL,
+    UNIQUE(site, check_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_assess_runs_site ON assess_runs (site, id);
 """
 
 #: Final schema: sites, findings (S4-pinned), audit_log, then the S2/S3 tables.
@@ -625,3 +654,78 @@ def diff_kept(current, previous) -> tuple[list[str], list[str], list[str]]:
     cur, prev = set(current), set(previous)
     sort = lambda ids: sorted(ids, key=lambda s: s.lower())  # noqa: E731 (pinned seam)
     return sort(cur - prev), sort(prev - cur), sort(cur & prev)
+
+
+# ----------------------------------------------------------------- S12: assess
+#
+# assess_runs: the site's CURRENT "cover more" findings (security-config +
+# detection-only injection). The latest run is authoritative — a new run
+# replaces the site's previous rows (delete-then-insert inside one transaction).
+
+_ASSESS_COLUMNS = (
+    "category", "check_id", "title", "severity", "cvss_score", "cvss_vector",
+    "cwe", "owasp", "description", "impact", "evidence", "remediation",
+    "references", "status",
+)
+
+
+def replace_assess(conn: sqlite3.Connection, site: str, findings: list[dict], created_at: str) -> int:
+    """Replace the site's current assessment with ``findings``.
+
+    Each ``finding`` dict carries the 14 non-id columns (see
+    ``_ASSESS_COLUMNS``); missing keys default to ''/None. Runs in one
+    transaction: DELETE the site's rows, then INSERT the new set. Returns the
+    number of rows now stored for the site. Never raises on a partial finding
+    (missing key -> default), so a check that could not produce a value still
+    records a clean row.
+    """
+    conn.execute("DELETE FROM assess_runs WHERE site = ?", (site,))
+    # defensive dedupe by check_id (first occurrence wins) — enforces the
+    # UNIQUE(site, check_id) constraint regardless of the finding source.
+    dedup: dict[str, dict] = {}
+    for f in findings:
+        cid = str(f.get("check_id") or "")
+        if cid and cid in dedup:
+            continue
+        dedup[cid] = f
+    ordered = [f for f in findings if not str(f.get("check_id") or "")]
+    ordered += [dedup[k] for k in dedup]
+    rows = []
+    for f in ordered:
+        vals = []
+        for col in _ASSESS_COLUMNS:
+            v = f.get(col)
+            if v is None:
+                vals.append(None if col == "cvss_score" else "")
+            else:
+                vals.append(v)
+        rows.append((site, *vals, created_at))
+    cols = ", ".join(f'"{c}"' for c in ("site", *_ASSESS_COLUMNS, "created_at"))
+    placeholders = ", ".join("?" for _ in ("site", *_ASSESS_COLUMNS, "created_at"))
+    conn.executemany(
+        f"INSERT INTO assess_runs ({cols}) VALUES ({placeholders})", rows,
+    )
+    conn.commit()
+    return len(rows)
+
+
+def latest_assess(conn: sqlite3.Connection, site: str) -> list[dict]:
+    """The site's CURRENT assessment findings, ordered by severity (Critical
+    first) then check_id. Each row is a dict with the 14 non-id columns plus
+    ``created_at``. Empty list when the site has no assessment yet."""
+    sev_rank = {
+        "critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4, "informational": 4,
+    }
+    rows = conn.execute(
+        'SELECT category, check_id, title, severity, cvss_score, cvss_vector, '
+        'cwe, owasp, description, impact, evidence, remediation, "references", '
+        'status, created_at FROM assess_runs WHERE site = ?',
+        (site,),
+    ).fetchall()
+    out = [dict(zip(_ASSESS_COLUMNS + ("created_at",), r)) for r in rows]
+    out.sort(key=lambda f: (
+        sev_rank.get(str(f.get("severity", "")).lower(), 9),
+        str(f.get("cvss_score") or 0.0),
+        str(f.get("check_id", "")),
+    ))
+    return out

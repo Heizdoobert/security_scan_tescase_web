@@ -103,6 +103,17 @@ def build_parser() -> _Parser:
         help="diff the site's current kept findings vs its previous snapshot batch (F12)")
     sp_diff.add_argument("ref", help="site url or name")
 
+    sp_assess = sub.add_parser(
+        "assess",
+        help="run the 'cover more' checks (security-config + detection-only injection) "
+             "and store the findings (S12)")
+    sp_assess.add_argument("ref", help="site url or name")
+
+    sp_proreport = sub.add_parser(
+        "proreport",
+        help="write the professional assessment report: <slug>_pro.md + <slug>_pro.html (S12)")
+    sp_proreport.add_argument("ref", help="site url or name")
+
     up = sub.add_parser("audit", help="print audit_log rows (newest first)")
     up.add_argument("--last", type=int, default=20, help="max rows (default 20)")
 
@@ -385,6 +396,45 @@ def cmd_diff(args: argparse.Namespace) -> int:
     return diffmod.run_diff(site)
 
 
+def cmd_assess(args: argparse.Namespace) -> int:
+    """``assess`` (S12): run the "cover more" checks and store the findings.
+
+    Unknown site -> pinned ``UNKNOWN SITE: <ref>`` + exit 1 + the pinned
+    ``unknown_site`` audit row. Gate DENY (exit 2), no-url (exit 1) and the
+    check execution are handled inside ``assess.run_assess``; no tracebacks
+    (F15).
+    """
+    from . import assess as assessmod
+
+    sites = load_sites()
+    site = find_site(sites, args.ref)
+    if site is None:
+        print(f"UNKNOWN SITE: {args.ref}", flush=True)
+        db.log_action("assess", target=str(args.ref), result="unknown_site",
+                      detail=f"input={args.ref}")
+        return 1
+    return assessmod.run_assess(site)
+
+
+def cmd_proreport(args: argparse.Namespace) -> int:
+    """``proreport`` (S12): the professional assessment report (MD + HTML).
+
+    Unknown site -> pinned ``UNKNOWN SITE: <ref>`` + exit 1. No fingerprints
+    (exit 1) and the exactly-one-audit-row side effect are handled inside
+    ``proreport.run_proreport``; no tracebacks (F15).
+    """
+    from . import proreport
+
+    sites = load_sites()
+    site = find_site(sites, args.ref)
+    if site is None:
+        print(f"UNKNOWN SITE: {args.ref}", flush=True)
+        db.log_action("proreport", target=str(args.ref), result="unknown_site",
+                      detail=f"input={args.ref}")
+        return 1
+    return proreport.run_proreport(site)
+
+
 # ------------------------------------------------------------------- S10: init / scan / scan-all / digest
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -476,6 +526,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_report(args)
         if args.command == "diff":
             return cmd_diff(args)
+        if args.command == "assess":
+            return cmd_assess(args)
+        if args.command == "proreport":
+            return cmd_proreport(args)
         if args.command == "audit":
             return cmd_audit(args)
         if args.command == "init":
