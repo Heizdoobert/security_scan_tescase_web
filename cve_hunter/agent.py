@@ -6,8 +6,12 @@ Pinned by contracts/s5.md:
 - endpoint knobs come from the environment with these defaults (never
   hardcoded in tests): ``LLM_BASE_URL`` default
   ``http://10.69.0.217:11436/v1``, ``LLM_API_KEY`` default ``ollama-local``
-  (sent as ``Authorization: Bearer <key>``), ``LLM_MODEL`` default
-  ``qwen3.8:27b-256k``, ``LLM_TIMEOUT_S`` default ``120``;
+  (sent as ``Authorization: Bearer *** ``LLM_MODEL`` default
+  ``qwen3.8:27b-256k``, ``LLM_TIMEOUT_S`` default ``120``,
+  ``LLM_MAX_TOKENS`` default ``4096`` (the 27b model is a reasoning model —
+  it spends ~1k tokens on chain-of-thought before emitting the JSON
+  decision, so the completion budget must clear that, else ``content`` is
+  empty and ``parse_decision`` fails);
 - **pinned testability seam**: ``agent_call(context, transport)`` builds the
   pinned request and invokes ``transport(url, body, headers) -> dict`` (the
   real transport is ``real_transport`` below, the ~20-line urllib client in
@@ -141,7 +145,7 @@ def build_request(context: dict) -> tuple[str, dict, dict]:
     body = {
         "model": _env("LLM_MODEL", DEFAULT_MODEL),
         "temperature": 0.2,
-        "max_tokens": 1024,
+        "max_tokens": int(_env("LLM_MAX_TOKENS", "4096")),
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},

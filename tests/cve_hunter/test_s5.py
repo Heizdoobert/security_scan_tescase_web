@@ -159,7 +159,7 @@ def test_agent_protocol_payload(home, monkeypatch):
     body = captured["body"]
     assert body["model"] == "qwen3.8:27b-256k"
     assert body["temperature"] == 0.2
-    assert body["max_tokens"] == 1024
+    assert body["max_tokens"] == 4096
     assert body["response_format"] == {"type": "json_object"}
     msgs = body["messages"]
     assert len(msgs) == 2
