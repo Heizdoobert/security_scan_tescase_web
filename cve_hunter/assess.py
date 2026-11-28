@@ -14,8 +14,15 @@ server-side families against a site:
   of attached profiles — their endpoints are public; they run under
   permission ``full`` (like injection) and are SKIPPED with a one-line note
   under ``safe``. Full deterministic order:
-  config -> injection -> lfi -> ssrf -> oredirect -> idor (idor last, only
-  when --idor eligible).
+  config -> injection -> lfi -> ssrf -> oredirect -> jsonapi -> idor
+  (idor last, only when --idor eligible).
+- **jsonapi** (A17, contracts/s17.md Scope 1) — SQLi/XSS through JSON
+  request-body fields on discovered JSON endpoints (categories
+  ``jsonsqli`` / ``jsonxss``). It ALWAYS runs STATELESS (no session cookie
+  sent, PoC carries no Cookie header — the JSON API area is public); it
+  runs under permission ``full`` (like the A16 families) and is SKIPPED
+  with a one-line note under ``safe``; its per-site probe budget is its OWN
+  constant (32; ``injection.MAX_PROBES`` = 24 stays untouched).
 - **idor** (A15, contracts/s15.md Scope 3+4) — dual-session IDOR/BOLA,
   opt-in via ``--idor``: runs ONLY when the flag is set, ``>=2`` profiles are
   attached, permission is ``full`` and ``--no-auth`` is NOT set. All profiles
@@ -78,7 +85,7 @@ def run_assess(site: dict, no_auth: bool = False, idor: bool = False) -> int:
     (it is skipped, with a one-line note, when <2 profiles, permission !=
     full, or --no-auth).
     """
-    from . import checks, injection, session as sessionmod
+    from . import checks, injection, jsonapi, session as sessionmod
     from .idor import run_idor
 
     name = str(site.get("name") or "")
@@ -200,6 +207,28 @@ def run_assess(site: dict, no_auth: bool = False, idor: bool = False) -> int:
                           f"findings={len(a16_findings)}")
         db.log_action(f"{tag}_run", target=name, result="ok", detail=a16_detail)
 
+    # --- A17 jsonapi family (contracts/s17.md Scope 1) — ALWAYS STATELESS --
+    # Deterministic order: config -> injection -> lfi -> ssrf -> oredirect
+    # -> jsonapi -> idor. Runs under permission `full` only (skipped with a
+    # one-line note under `safe`), stateless (no session cookie — the JSON
+    # API area is public), with its OWN probe budget (32). Logs its own
+    # `json_run` audit row.
+    json_decision = gate.Gate.check(site, "exploit_verify")
+    if isinstance(json_decision, gate.Deny):
+        db.log_action("json_run", target=name, result="skipped",
+                      detail="gate: safe permission")
+        jsonapi_note = "skipped (safe permission)"
+    else:
+        japi_reqs, japi_findings, jsonapi_note, japi_meta = \
+            jsonapi.run_jsonapi(site)
+        requests += japi_reqs
+        findings.extend(japi_findings)
+        japi_detail = (f"endpoints={japi_meta['endpoints']} "
+                       f"candidates={japi_meta['candidates']} "
+                       f"probes={japi_reqs} findings={len(japi_findings)}")
+        db.log_action("json_run", target=name, result="ok",
+                      detail=japi_detail)
+
     # --- idor (A15 Scope 3+4) — dual-session, only when eligible --------
     idor_note = ""
     if idor_eligible and len(sessions) >= 2:
@@ -233,10 +262,18 @@ def run_assess(site: dict, no_auth: bool = False, idor: bool = False) -> int:
     if idor:  # --idor requested -> one-line note (ran or skipped); A14 line
         idor_part = f" idor={idor_note if idor_eligible else idor_skip}"
     a16_part = " " + " ".join(a16_notes) if a16_notes else ""
+    # A17: the jsonapi note in the same per-site line (deterministic order:
+    # config -> injection -> lfi -> ssrf -> oredirect -> jsonapi -> idor)
+    if jsonapi_note == "skipped (safe permission)":
+        json_part = " json=skipped (safe permission)"
+    else:
+        json_part = (f" json=ran (endpoints={japi_meta['endpoints']} "
+                     f"candidates={japi_meta['candidates']} "
+                     f"probes={japi_reqs} findings={len(japi_findings)})")
     print(
         f"ASSESS {name}: findings={stored} (found={found} n/a={na}) "
         f"requests={requests} config={cfg_note}; injection={inj_note}"
-        f"{a16_part} auth={auth_note}{idor_part}",
+        f"{a16_part}{json_part} auth={auth_note}{idor_part}",
         flush=True,
     )
     db.log_action(
@@ -244,6 +281,7 @@ def run_assess(site: dict, no_auth: bool = False, idor: bool = False) -> int:
         detail=(f"stored={stored} found={found} requests={requests} "
                 f"config={cfg_note}; injection={inj_note}"
                 + (f"; {'; '.join(a16_notes)}" if a16_notes else "")
+                + f"; json={jsonapi_note}"
                 + f"; auth={auth_note}"
                 + (f"; idor={idor_note if idor_eligible else idor_skip}"
                    if idor else "")),

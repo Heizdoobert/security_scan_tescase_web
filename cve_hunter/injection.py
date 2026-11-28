@@ -52,6 +52,20 @@ SQLI_MARKERS = (
     "com.microsoft.sqlserver", "driver.php",
 )
 XSS_MARKER = "cvehunter_xss_probe_9f3a2c"
+#: A17 C2 (Phase 4): the pinned CONDITIONAL HTML probe. It is sent ONLY at
+#: the run_injection level, immediately AFTER the inert marker probe has
+#: already detected XSS on the same (endpoint, field) — ``_detect_xss``
+#: itself stays exactly 1 probe (test_s13.py:211-212 pins ``n == 1``).
+#: The outcome appends ONE additive ESCAPING CHECK line to the finding's
+#: stored evidence (never a new finding — precision over recall).
+XSS_HTML_PROBE = "cvehunter_xss_html_7c2d4e<b>x</b>"
+
+#: A17 C2: the two pinned ESCAPING CHECK outcome lines (byte-exact).
+ESCAPING_VERBATIM_LINE = (
+    "ESCAPING CHECK: unescaped-verbatim (execution-capable) — demonstrated")
+ESCAPING_ESCAPED_LINE = (
+    "ESCAPING CHECK: escaped (reflected but not executable as-is) — "
+    "demonstrate with a browser PoC before submitting")
 
 OWASP_INJECTION = "A03:2021 Injection"
 
@@ -487,6 +501,26 @@ def run_injection(site: dict, session=None) -> tuple[int, list[dict], str]:
         requests += n2
         budget -= n2
         if f2:
+            # A17 C2 (Phase 4): CONDITIONAL escaping check — ONLY because
+            # the inert marker probe already detected XSS, send the pinned
+            # C2 HTML probe immediately after and APPEND ONE additive
+            # ESCAPING CHECK line to the finding's stored evidence
+            # (unescaped-verbatim when the HTML value is echoed byte-
+            # verbatim; the escaped line otherwise — 'neither' included).
+            # The line is rendered by bounty.py from the stored evidence.
+            # Never creates a finding on its own (precision over recall).
+            if budget >= 1:
+                try:
+                    r_esc, _m_esc = _probe(c, XSS_HTML_PROBE, session)
+                except Exception:
+                    r_esc = None
+                if (r_esc is not None and r_esc.get("kind") == "http"
+                        and XSS_HTML_PROBE in _decode(r_esc.get("body", b""))):
+                    f2["evidence"] += "\n" + ESCAPING_VERBATIM_LINE
+                else:
+                    f2["evidence"] += "\n" + ESCAPING_ESCAPED_LINE
+                requests += 1
+                budget -= 1
             findings.append(f2)
         if budget <= 0:
             break

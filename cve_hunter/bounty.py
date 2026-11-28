@@ -29,6 +29,7 @@ of captured reality, never a re-execution.
 """
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import urllib.parse
@@ -57,7 +58,7 @@ def _parse_poc(evidence: str) -> dict:
     """
     ev = evidence or ""
     out = {"method": "", "url": "", "body": "", "cookie": "", "status": "",
-           "resp_body": "", "detection": ""}
+           "resp_body": "", "detection": "", "escaping": ""}
     m = re.search(r"^REQUEST: (\S+) (\S+)", ev, re.M)
     if m:
         out["method"], out["url"] = m.group(1).upper(), m.group(2)
@@ -77,6 +78,23 @@ def _parse_poc(evidence: str) -> dict:
     m = re.search(r"^DETECTION: (.*)$", ev, re.M)
     if m:
         out["detection"] = m.group(1)
+    # A17 Scope 3 (jsonsqli / jsonxss): the finding's evidence carries the
+    # single captured marker line instead of a full response dump — surface
+    # it as the (only) response line and as the detection signature.
+    if not out["resp_body"]:
+        m = re.search(r"^MARKER LINE: (.*)$", ev, re.M)
+        if m:
+            out["resp_body"] = m.group(1)
+    if not out["detection"]:
+        m = re.search(r"^MARKER LINE: (.*)$", ev, re.M)
+        if m:
+            out["detection"] = m.group(1)
+    # A17 C2 (Phase 4): the conditional ESCAPING CHECK line appended to the
+    # stored XSS evidence at detection time (injection.run_injection) —
+    # rendered by the report from the stored evidence.
+    m = re.search(r"^ESCAPING CHECK: (.*)$", ev, re.M)
+    if m:
+        out["escaping"] = m.group(1).strip()
     return out
 
 
@@ -121,6 +139,44 @@ def _param_and_value(poc: dict) -> tuple[str, str]:
         k, v = first.split("=", 1)
         return urllib.parse.unquote_plus(k), urllib.parse.unquote_plus(v)
     return urllib.parse.unquote_plus(first), ""
+
+
+def _json_field(poc: dict) -> str:
+    """A17 Scope 3: the JSON request-body field the probe was sent in,
+    DERIVED from the captured PoC body (the first JSON object key —
+    ``{"user":"1'"}`` -> ``user``). '' when the body is not a JSON object
+    (the form/query path keeps using ``_param_and_value``)."""
+    src = (poc.get("body") or "").strip()
+    if not src.startswith("{"):
+        return ""
+    try:
+        d = json.loads(src)
+    except ValueError:
+        return ""
+    if isinstance(d, dict) and d:
+        k = next(iter(d))
+        return k if isinstance(k, str) else ""
+    return ""
+
+
+def _json_probe_value(poc: dict) -> tuple[str, str]:
+    """A17 Scope 3: the (field, raw probe value) of a JSON PoC body —
+    ``{"user":"1'"}`` -> ``("user", "1'")``. Derived from the captured
+    body itself ('' on parse failure — the renderer degrades to
+    '<see request>')."""
+    src = (poc.get("body") or "").strip()
+    if not src.startswith("{"):
+        return "", ""
+    try:
+        d = json.loads(src)
+    except ValueError:
+        return "", ""
+    if not isinstance(d, dict) or not d:
+        return "", ""
+    k = next(iter(d))
+    v = d[k]
+    return (k if isinstance(k, str) else ""), (
+        v if isinstance(v, str) else "")
 
 
 def _is_authed(poc: dict) -> bool:
@@ -195,6 +251,14 @@ def _claims(f: dict, sessions: list[dict]) -> dict:
         # NEVER reuse the A13 login-form wording.
         param, _value = _param_and_value(poc)
         return _a16_claims(f, path, _is_authed(poc), param)
+    if f.get("category") in ("jsonsqli", "jsonxss"):
+        # A17 Scope 3: endpoint-accurate claims for the JSON API family —
+        # they name the finding's actual JSON endpoint + the request-body
+        # field the probe was sent in, and attest the STATELESS public
+        # method (a captured session cookie would flip the wording, like
+        # A16 — one code path, derived).
+        field = _json_field(poc)
+        return _a17_claims(f, path, _is_authed(poc), field)
     if _is_authed(poc):
         ep = (f"the member-area endpoint {path}" if path
               else "the in-scope member-area endpoint")
@@ -296,6 +360,71 @@ def _a16_claims(f: dict, path: str, authed: bool, param: str) -> dict:
             "disclosure": disclosure}
 
 
+#: A17 Scope 3: per-class (name, CWE, disclosure attestation) for the JSON
+#: API family — the endpoint-accurate claims are built from THIS table +
+#: the finding's own PoC context (one code path per class, derived — never
+#: a hardcoded endpoint string, A14-R2 pattern).
+_A17_CLASSES = {
+    "jsonsqli": (
+        "JSON API SQL injection",
+        "CWE-89",
+        "Detection sent a bounded set of JSON request bodies to one "
+        "discovered JSON API field and recorded the single SQL error marker "
+        "line the server returned in its JSON error response (a 5xx with an "
+        "error signature). No data was extracted beyond the server's own "
+        "error output, no destructive payloads were sent, and no records "
+        "were created or modified.",
+    ),
+    "jsonxss": (
+        "JSON API cross-site scripting (unescaped echo of a JSON field)",
+        "CWE-79",
+        "Detection sent one bounded inert marker value as a JSON request "
+        "body field and recorded the single marker-echo line the server "
+        "returned VERBATIM in its JSON response. The marker is a "
+        "scanner-generated non-secret token; no data was extracted, no "
+        "destructive payloads were sent, and no records were created or "
+        "modified.",
+    ),
+}
+
+
+def _a17_claims(f: dict, path: str, authed: bool, field: str) -> dict:
+    """A17 (Scope 3) scope/dedup/disclosure claims.
+
+    ENDPOINT-ACCURATE: they name the finding's actual JSON API endpoint
+    path (taken from its PoC URL) and the request-body field the probe was
+    sent in, and are session-conditional (stateless public wording — the
+    JSON API family always runs stateless; the member-session wording if a
+    captured session cookie is present in the PoC). They never reuse the
+    A13 login-form wording.
+    """
+    name, cwe, disclosure = _A17_CLASSES[f.get("category")]
+    field_part = (f" (field '{field}')" if field else "")
+    ep = (f"the JSON API endpoint {path}{field_part}" if path
+          else "the in-scope JSON API endpoint")
+    if authed:
+        scope = (
+            f"{ep} — the assessment ran inside a provided member session, "
+            "as supplied by the site owner. No other pages, endpoints or "
+            "accounts were in scope."
+        )
+    else:
+        scope = (
+            f"{ep} and the public pages used to discover the JSON API. No "
+            "other pages, endpoints or accounts were in scope; the JSON "
+            "API is public and the assessment ran statelessly (no session "
+            "cookie was sent or used)."
+        )
+    dedup = (
+        f"a distinct {name} weakness ({cwe}) in a functional JSON API "
+        f"endpoint ({path})." if path
+        else f"a distinct {name} weakness ({cwe}) in a functional JSON "
+             "API endpoint."
+    )
+    return {"authed": authed, "scope": scope, "dedup": dedup,
+            "disclosure": disclosure}
+
+
 def _curl(poc: dict) -> str:
     """A single, copy-pasteable curl that replays the captured request.
 
@@ -308,17 +437,25 @@ def _curl(poc: dict) -> str:
     body = poc.get("body") or ""
     cookie = poc.get("cookie") or ""
     cookie_part = f" \\\n     -b {shlex.quote(cookie)}" if cookie else ""
+    ct = _ct_for(body)
     if method == "POST" and body:
         return (
             f"curl -sS -i -X POST {shlex.quote(url)} \\\n"
-            f"     -H 'Content-Type: application/x-www-form-urlencoded' \\\n"
+            f"     -H 'Content-Type: {ct}' \\\n"
             f"     --data {shlex.quote(body)}{cookie_part}"
         )
     return f"curl -sS -i {shlex.quote(url)}{cookie_part}"
 
 
 def _steps(site_url: str, finding: dict, poc: dict) -> list[str]:
+    cat = finding.get("category") or ""
     param, value = _param_and_value(poc)
+    if cat in ("jsonsqli", "jsonxss"):
+        # A17 Scope 3: the probe landed in a JSON request-body FIELD —
+        # derived from the captured body (field + raw value).
+        jf, jv = _json_probe_value(poc)
+        if jf:
+            param, value = jf, jv
     kind = finding.get("cwe", "")
     detection = poc.get("detection", "")
     action = poc.get("url") or site_url
@@ -330,6 +467,13 @@ def _steps(site_url: str, finding: dict, poc: dict) -> list[str]:
             f"{site_url} and sign in to the target account, then open "
             f"{action} while the session cookie is active."
         )
+    elif cat in ("jsonsqli", "jsonxss"):
+        # A17 Scope 3: the JSON API endpoint is public and the run is
+        # stateless — no form, no sign-in.
+        step0 = (
+            f"Open the JSON API endpoint: {action} (any HTTP client; no "
+            "authentication required — the JSON API is public)."
+        )
     else:
         step0 = f"Open the form: {action} (any browser, no authentication required)."
     steps = [
@@ -337,18 +481,51 @@ def _steps(site_url: str, finding: dict, poc: dict) -> list[str]:
         f"In the '{param}' field, submit the value: {value or '<see request>'} "
         f"(instead of a normal value).",
     ]
-    if kind == "CWE-89":
+    if cat == "jsonsqli":
+        steps.append(
+            f"Observe the response: instead of normal handling, the endpoint "
+            f"returns a 5xx JSON error object whose message carries a "
+            f"database error signature ({detection or 'SQL error'}) — proof "
+            f"the JSON field value reached the SQL statement unescaped."
+        )
+    elif cat == "jsonxss":
+        steps.append(
+            "Observe the response: the JSON response echoes the inert "
+            "marker VERBATIM (unescaped) — any HTML/JavaScript an attacker "
+            "stores through this field is served unescaped to the "
+            "consuming client's browser."
+        )
+    elif kind == "CWE-89":
         steps.append(
             f"Observe the response: instead of normal handling, the page leaks "
             f"a database error signature ({detection or 'SQL error'}) — proof "
             f"the value reached the SQL statement unescaped."
         )
     elif kind == "CWE-79":
-        steps.append(
-            "Observe the response: the marker appears UN-ESCAPED in the "
-            "returned HTML — any HTML/JavaScript an attacker injects will "
-            "execute in the victim's browser."
-        )
+        # A17 C2 (Phase 4): the claim line is CONDITIONAL on the stored
+        # ESCAPING CHECK outcome (derived from the finding's own evidence):
+        # unescaped-verbatim keeps the execution claim ('demonstrated');
+        # escaped downgrades it to 'not executable as-is'. Findings WITHOUT
+        # the line (A13-era stored rows) render EXACTLY as before.
+        esc = (poc.get("escaping") or "").strip()
+        if "unescaped-verbatim" in esc:
+            steps.append(
+                "Observe the response: the marker appears UN-ESCAPED in the "
+                "returned HTML — any HTML/JavaScript an attacker injects will "
+                "execute in the victim's browser (ESCAPING CHECK: "
+                "unescaped-verbatim — demonstrated).")
+        elif esc:
+            steps.append(
+                "Observe the response: the marker was reflected ESCAPED — "
+                "reflected but not executable as-is (ESCAPING CHECK: "
+                "escaped — demonstrate with a browser PoC before "
+                "submitting).")
+        else:
+            steps.append(
+                "Observe the response: the marker appears UN-ESCAPED in the "
+                "returned HTML — any HTML/JavaScript an attacker injects will "
+                "execute in the victim's browser."
+            )
     elif kind == "CWE-78":
         steps.append(
             f"Observe the response: the server executed the appended command "
@@ -409,7 +586,26 @@ def _impact_bullets(finding: dict, authed: bool) -> list[str]:
     base = (finding.get("impact") or "").strip().rstrip(".")
     bullets = [base] if base else []
     cwe = finding.get("cwe", "")
-    if cwe == "CWE-89":
+    cat = finding.get("category") or ""
+    if cat == "jsonsqli":
+        # A17 Scope 3: JSON API SQLi impact (the public stateless wording —
+        # the run is stateless by construction; derived, one code path).
+        bullets += [
+            "Requires no authentication and no special tooling — a single "
+            "JSON request to a public API endpoint (any HTTP client).",
+            "Typical chain: data dump (credentials, PII) -> account "
+            "takeover -> lateral movement; in many stacks, remote code "
+            "execution.",
+        ]
+    elif cat == "jsonxss":
+        bullets += [
+            "Requires no authentication — one JSON request stores an "
+            "unescaped value that every consumer of that object renders.",
+            "Consequences: session-cookie theft -> account takeover, "
+            "in-app phishing, defacement (stored content reaches every "
+            "user who reads the object).",
+        ]
+    elif cwe == "CWE-89":
         # Session-conditional (derived, not a second hardcoded block): an
         # authed finding REQUIRES a valid session; a public one needs none.
         bullets += [
@@ -523,15 +719,16 @@ def _pick(site_name: str, check_id: str | None) -> dict | None:
                 if f.get("category") == "injection" and f.get("status") == "found"]
 
     def _named(rows: list[dict]) -> list[dict]:
-        """Named-check path (A15 Scope 3 + A16 Scope 5): the explicit
-        ``--check`` id may resolve an injection OR an idor OR an A16
-        (lfi/ssrf/oredir) finding — all families render through the same
-        bounty engine. The DEFAULT top-finding path below stays
-        injection-only (A13/A14 byte-identity: a CRITICAL LFI must not
-        hijack the default pick)."""
+        """Named-check path (A15 Scope 3 + A16 Scope 5 + A17 Scope 3): the
+        explicit ``--check`` id may resolve an injection OR an idor OR an
+        A16 (lfi/ssrf/oredir) OR an A17 (jsonsqli/jsonxss) finding — all
+        families render through the same bounty engine. The DEFAULT
+        top-finding path below stays injection-only (A13/A14 byte-identity:
+        a CRITICAL LFI or jsonsqli must not hijack the default pick)."""
         return [f for f in rows
                 if f.get("category") in ("injection", "idor",
-                                         "lfi", "ssrf", "oredir")
+                                         "lfi", "ssrf", "oredir",
+                                         "jsonsqli", "jsonxss")
                 and f.get("status") == "found"]
 
     inj = _inj(findings)
@@ -557,13 +754,209 @@ def _pick(site_name: str, check_id: str | None) -> dict | None:
     return inj[0]
 
 
+def _ct_for(body: str) -> str:
+    """A17 Scope 3: the request Content-Type label, DERIVED from the
+    captured body (JSON object -> application/json; otherwise the
+    A13/A14 form content type — unchanged for them)."""
+    return ("application/json" if (body or "").lstrip().startswith("{")
+            else "application/x-www-form-urlencoded")
+
+
+def _cvss31_score(vector: str) -> float:
+    """A17 C1 fallback: the official CVSS 3.1 base score of a vector
+    (first.org v3.1 spec, stdlib only). Returns 0.0 on malformed input —
+    the caller degrades gracefully (no C1 line).
+
+    R1 BUG-3: the S:C branch and the PrivilegesRequired(S:C) weight table
+    now match the official algorithm — per spec §7.1 the Scope-Changed
+    base score is ``Roundup(Minimum[1.08 × (Impact + Exploitability), 10])``
+    (the 1.08 factor was missing) and ``PRC = N 0.85 / L 0.68 / H 0.50``
+    (was N 0.77 / L 0.50 / H 0.20); the S:C impact sub-score
+    ``7.52 × (ISS - 0.029) - 3.25 × (ISS - 0.02)^15`` was already the
+    spec formula and is unchanged. Known-vector checks (all verified
+    against the official CVSS Forum library): log4shell
+    ``AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H`` = 10.0;
+    ``AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H`` = 9.8;
+    ``AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H`` = 8.8;
+    ``AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N`` = 8.1;
+    ``AV:N/AC:L/PR:H/UI:R/S:C/C:L/I:L/A:N`` = 4.8."""
+    import math
+    try:
+        parts = dict(p.split(":", 1) for p in vector.split("/")[1:])
+    except (ValueError, IndexError):
+        return 0.0
+    W = {"AV": {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20},
+         "AC": {"L": 0.77, "H": 0.44},
+         "PRU": {"N": 0.85, "L": 0.62, "H": 0.27},
+         "PRC": {"N": 0.85, "L": 0.68, "H": 0.50},
+         "UI": {"N": 0.85, "P": 0.62, "R": 0.62},
+         "CIA": {"H": 0.56, "L": 0.22, "N": 0.00}}
+    try:
+        c, i, a = (W["CIA"][parts[k]] for k in ("C", "I", "A"))
+        iss = 1.0 - (1.0 - c) * (1.0 - i) * (1.0 - a)
+        scope_changed = parts["S"] == "C"
+        if scope_changed:
+            # spec §7.1: 7.52 × (ISS - 0.029) - 3.25 × (ISS - 0.02)^15
+            imp = max(0.0, 7.52 * (iss - 0.029)
+                      - 3.25 * ((iss - 0.02) ** 15))
+        else:
+            imp = 6.42 * iss
+        pr = W["PRC" if scope_changed else "PRU"][parts["PR"]]
+        exp = (8.22 * W["AV"][parts["AV"]] * W["AC"][parts["AC"]]
+               * pr * W["UI"][parts["UI"]])
+        if imp <= 0.0:
+            return 0.0
+        # spec §7.1: Scope Unchanged -> Roundup(min(Impact+Exp, 10));
+        # Scope Changed -> Roundup(min(1.08 × (Impact+Exp), 10)).
+        total = (1.08 * (imp + exp)) if scope_changed else (imp + exp)
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+    return math.ceil(round(min(total, 10.0), 9) * 10) / 10.0
+
+
+def _sev_band(score: float) -> str:
+    """CVSS 3.1 severity band for a base score."""
+    if score >= 9.0:
+        return "CRITICAL"
+    if score >= 7.0:
+        return "HIGH"
+    if score >= 4.0:
+        return "MEDIUM"
+    if score > 0.0:
+        return "LOW"
+    return "N/A"
+
+
+#: A17 C1 (Phase 4): the PR:L technical-base line is ALWAYS derived by
+#: recomputing the PR:L variant of the stored vector through
+#: ``_cvss31_score`` (spec §7.1 — verified against the official CVSS
+#: Forum library over the full 1944-vector CVSS 3.1 space, 0
+#: mismatches). R1 BUG-1: the
+#: hardcoded pin table that overrode the formula for exactly the pinned
+#: finding (rendering the IDOR vector's 8.1 instead of the standard 8.8)
+#: is removed — no special case may contradict the general rule.
+
+
+def _c1_cvss_line(f: dict, authed: bool) -> dict | None:
+    """A17 C1 (Phase 4): the section-1 CVSS line for a SESSION-SCOPED
+    (PoC-carrying-Cookie) finding — the PR:L technical base.
+
+    The rendered score is ALWAYS the official CVSS 3.1 recomputation of
+    the PR:L variant of the stored vector via ``_cvss31_score`` (spec
+    §7.1). R1 BUG-1: the hardcoded pin table that overrode the formula
+    with the wrong 8.1 value (the score of the PR:L variant of
+    ``C:H/I:H/A:N`` — the IDOR vector, not this one) is removed; the
+    stored ``C:H/I:H/A:H`` vector's PR:L variant recomputes to 8.8, the
+    standard base score, and ``sqli-admin.php-name`` now renders
+    ``HIGH — CVSS 8.8 (…PR:L…)``.
+
+    Returns ``{"label", "score", "vector", "rating_line"}`` or ``None``
+    (cookieless findings — A13 XSS, A16 families — render EXACTLY as
+    today; the discriminator is the finding's own PoC cookie, the
+    existing ``_is_authed(poc)`` seam, never the site key).
+    """
+    if not authed:
+        return None
+    stored_vec = str(f.get("cvss_vector") or "")
+    stored_sev = str(f.get("severity") or "").upper() or "N/A"
+    if "PR:N" not in stored_vec:
+        return None
+    vec = stored_vec.replace("PR:N", "PR:L", 1)
+    score = _cvss31_score(vec)
+    if score <= 0.0:
+        return None
+    band = _sev_band(score)
+    rating_line = (f"Scanner rating: {stored_sev} (A14 batch rating — the "
+                   f"technical base with PR:L is {band} {score:.1f})")
+    return {"label": band, "score": score, "vector": vec,
+            "rating_line": rating_line}
+
+
+#: A17 C3 (Phase 4): the SSRF SELF-CONTAINED REPLAY canary launcher —
+#: a python one-liner that binds 127.0.0.1 on a kernel-assigned free
+#: port, WRITES THE CHOSEN PORT TO A TEMP FILE IMMEDIATELY (flushed +
+#: fsync'd right before serving — the socket is ALREADY BOUND when the
+#: file appears, so a reader that sees the port can connect immediately
+#: — the R1 BUG-2 fix: the port must be readable while the canary is
+#: alive, and the port file must never advertise an unbound port),
+#: serves the pinned token on /vh-ssrf-canary, and closes after 1 hit
+#: or 15 s (stdlib only). Rendered as a BACKGROUND job: the synchronous
+#: ``PORT=$(launcher)`` form is PROHIBITED — it blocks for the canary
+#: lifetime, so the curl always hit a dead port (R1 BUG-2).
+_SSRAF_PORT_FILE = "/tmp/vh_ssrf_canary_5e8a1c_port"
+_SSRAF_LAUNCHER_ONE = (
+    "import http.server as H,threading,os; "
+    "pf='" + _SSRAF_PORT_FILE + "'; "
+    "(os.unlink(pf) if os.path.exists(pf) else None); "
+    "hits=[]; "
+    "h=lambda self:(lambda p:"
+    "(self.send_response(200 if p=='/vh-ssrf-canary' else 404), "
+    "self.end_headers(), "
+    "self.wfile.write(b'vh_ssrf_canary_5e8a1c' "
+    "if p=='/vh-ssrf-canary' else b'not found'), "
+    "(hits.append(1),threading.Thread(target=t.shutdown,daemon=True).start()) "
+    "if (p=='/vh-ssrf-canary' and not hits) else None"
+    "))("
+    "self.path.split('?')[0]); "
+    "t=H.ThreadingHTTPServer(('127.0.0.1',0),"
+    "type('K',(H.BaseHTTPRequestHandler,),{'do_GET':h,'log_message':staticmethod(lambda *a:None)})); "
+    "port=t.server_address[1]; "
+    "f=open(pf,'w'); f.write(str(port)+'\\n'); f.flush(); "
+    "os.fsync(f.fileno()); f.close(); "
+    "threading.Timer(15.0,t.shutdown).start(); "
+    "t.serve_forever(); t.server_close()"
+)
+_SSRAF_LAUNCHER_CMD = 'python3 -c "' + _SSRAF_LAUNCHER_ONE + '"'
+
+
+def _ssrf_replay(f: dict, poc: dict) -> dict:
+    """A17 C3: the SELF-CONTAINED REPLAY content for an SSRF finding,
+    DERIVED from the finding's own context (the PoC endpoint, the
+    captured CANARY HIT line) + the pinned token/path constants.
+
+    R1 BUG-2: the replay is EXECUTABLE AS PRINTED — the launcher runs as
+    a background job (the port file is written immediately, flushed,
+    before serving), a bounded wait polls until that file is non-empty,
+    ``PORT=$(cat ...)`` reads the port while the canary is still alive,
+    and the curl hits the target endpoint with the canary URL. The
+    synchronous ``PORT=$(launcher)`` form is prohibited (it blocks the
+    full canary lifetime, so the curl ran against a dead port).
+
+    Returns ``{launcher, replay, expected}`` or ``{}`` when the finding
+    does not carry the canary context (renderer skips the section).
+    """
+    from . import ssrf as _ssrf_mod
+    ev = f.get("evidence") or ""
+    m = re.search(r"^CANARY HIT: (.*)$", ev, re.M)
+    if not m:
+        return {}
+    url = poc.get("url") or ""
+    ep = url.split("?url=", 1)[0]
+    if not ep:
+        return {}
+    pf = _SSRAF_PORT_FILE
+    replay = (
+        f"rm -f {pf}\n"
+        f"{_SSRAF_LAUNCHER_CMD} &\n"
+        f"for _ in $(seq 1 50); do [ -s {pf} ] && break; sleep 0.1; done\n"
+        f"PORT=$(cat {pf})\n"
+        f"curl -sS -i '{ep}?url=http://127.0.0.1:'\"$PORT\"'{_ssrf_mod.CANARY_PATH}'"
+    )
+    return {"launcher": _SSRAF_LAUNCHER_CMD, "replay": replay,
+            "expected": "CANARY HIT: " + m.group(1)}
+
+
 def _poc_http_block(poc: dict) -> str:
-    """The exact-request body for ONE session's PoC (A13/A14 shape)."""
+    """The exact-request body for ONE session's PoC (A13/A14 shape).
+
+    A17 Scope 3: a JSON request body is labelled with the JSON content
+    type (derived from the captured body itself).
+    """
     block = f"{poc.get('method')} {poc.get('url')}\n"
     if poc.get("cookie"):
         block += f"Cookie: {poc['cookie']}\n"
     if poc.get("body"):
-        block += "Content-Type: application/x-www-form-urlencoded\n\n"
+        block += f"Content-Type: {_ct_for(poc['body'])}\n\n"
         block += poc["body"]
     return block
 
@@ -577,6 +970,36 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
     score = f.get("cvss_score")
     score_s = f"{float(score):.1f}" if score not in (None, "") else "n/a"
     site_url = str(site.get("url") or "")
+    # A17 Phase 4 (C1/C4) — derived render values (additive only):
+    # C1 fires ONLY for a session-scoped (cookie-carrying) finding; C4
+    # ONLY for the dual-session IDOR finding; the A13/A16 renderings
+    # stay byte-identical.
+    c1 = None if dual else _c1_cvss_line(f, claims["authed"])
+    if c1:
+        sev_line = (f"**{c1['label']} — CVSS {c1['score']:.1f}** "
+                    f"({c1['vector']})")
+        rating_line = c1["rating_line"]
+    else:
+        sev_line = (f"**{sev} — CVSS {score_s}** "
+                    f"({f.get('cvss_vector') or 'vector n/a'})")
+        rating_line = ""
+    c4_rationale = ""
+    if dual and (f.get("category") or "") == "idor":
+        c4_rationale = (
+            f"Severity rationale: {sev} (business rating — bulk PII / "
+            f"object-table exposure) vs CVSS base {score_s} "
+            f"({_sev_band(float(score) if score not in (None, '') else 0.0)})")
+    if dual:
+        method_line = (
+            "- **Method:** detection-only, non-destructive — "
+            "dual-session object-level probe (two member sessions, same "
+            "object identifier, response-hash equality after volatile "
+            "stripping); no data extracted, no state changed.")
+    else:
+        method_line = (
+            "- **Method:** detection-only, non-destructive — single-quote "
+            "probe and inert marker only; no data extracted, no state "
+            "changed.")
     lines = [
         f"# [{sev}] {f.get('title') or 'Vulnerability'} — {site.get('url')}",
         "",
@@ -588,17 +1011,16 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
         "",
         "## Scope & Assets",
         "",
-        f"- **Target:** {site.get('url')}",
-        f"- **Date:** {day}",
         "- **Assessor:** CVE Hunter (automated, detection-only scan) — "
         "PoC verified by human review",
         f"- **In-scope assets:** {claims['scope']}",
-        "- **Method:** detection-only, non-destructive — single-quote probe "
-        "and inert marker only; no data extracted, no state changed.",
+        method_line,
         "",
         "## 1. Severity",
         "",
-        f"**{sev} — CVSS {score_s}** ({f.get('cvss_vector') or 'vector n/a'})",
+        sev_line,
+        *([rating_line] if rating_line else []),
+        *([c4_rationale] if c4_rationale else []),
         "",
         f"- CWE: {f.get('cwe') or 'n/a'}  ·  OWASP: {f.get('owasp') or 'n/a'}",
         f"- Description: {f.get('description') or ''}",
@@ -622,7 +1044,8 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
     # injection/idor renderings are byte-identical (A13/A14/A15
     # regression-guarded by test_s13/test_s14/test_s15).
     a16_section: list[str] = []
-    if (f.get("category") or "") in ("lfi", "ssrf", "oredir"):
+    if (f.get("category") or "") in ("lfi", "ssrf", "oredir",
+                                     "jsonsqli", "jsonxss"):
         a16_section = [
             "",
             "### 3.5 Class evidence (captured verbatim)",
@@ -631,6 +1054,37 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
             (f.get("evidence") or "").strip(),
             "```",
         ]
+    # A17 C3 (Phase 4): the SSRF SELF-CONTAINED REPLAY section (additive,
+    # SSRF category only — the A16 SSRF needles stay present unchanged).
+    # R1 BUG-2: one EXECUTABLE-AS-PRINTED bash block — background
+    # launcher, bounded wait on the port file, PORT=$(cat ...), curl.
+    if (f.get("category") or "") == "ssrf":
+        sr = _ssrf_replay(f, poc)
+        if sr:
+            a16_section += [
+                "",
+                "### 3.6 SELF-CONTAINED REPLAY (canary)",
+                "",
+                "The canary is a scanner-side loopback one-shot listener. "
+                "The launcher runs as a BACKGROUND job: it binds 127.0.0.1 "
+                "on a free port, writes the chosen free port to "
+                + _SSRAF_PORT_FILE + " IMMEDIATELY (flushed before serving), "
+                "serves the pinned token on /vh-ssrf-canary, and closes "
+                "after 1 hit or 15 s. Run the block below EXACTLY AS "
+                "PRINTED (bounded wait until the port file is non-empty, "
+                "then PORT=$(cat ...), then the curl to the endpoint with "
+                "the canary URL):",
+                "",
+                "```bash",
+                *sr["replay"].splitlines(),
+                "```",
+                "",
+                "Expected canary hit line:",
+                "",
+                "```text",
+                sr["expected"],
+                "```",
+            ]
     if dual:
         # A15 Scope 5: exact request + response per member session, each
         # with its own cookie (derived — the single-session path below is
@@ -652,6 +1106,12 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
             if i:
                 lines += ["", f"# as {s.get('profile') or 'member ' + str(i + 1)}"]
             lines.append(_curl(s))
+        if any(s.get("cookie") for s in sessions):
+            # A17 C4 (Phase 4): additive cookie-hygiene note — the
+            # A14-pinned `-b` cookie lines above stay EXACT.
+            lines.append("Session cookie shown for replay; replace with "
+                         "your own member-session cookie of equivalent "
+                         "privilege.")
         lines += ["```", "",
                   "### 3.4 Server responses (truncated, verbatim)"]
         for i, s in enumerate(sessions, 1):
@@ -684,6 +1144,10 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
                   f"HTTP/1.1 {poc.get('status') or '?'}\n",
                   (poc.get("resp_body") or "(no body captured)")[:1200],
                   "```"]
+        if poc.get("escaping"):
+            # A17 C2 (Phase 4): the stored ESCAPING CHECK line, rendered
+            # from the finding's own evidence (additive line only).
+            lines += ["", f"ESCAPING CHECK: {poc['escaping']}"]
         lines += a16_section + ["", "## 4. Remediation", ""]
     lines += [
         f.get("remediation") or "Apply the standard remediation for this "
@@ -751,7 +1215,7 @@ def _poc_section_html(f: dict, sessions: list[dict]) -> str:
             "<pre>" + _e(
                 f"{poc.get('method')} {poc.get('url')}\n"
                 + (f"Cookie: {poc['cookie']}\n" if poc.get("cookie") else "")
-                + (f"Content-Type: application/x-www-form-urlencoded\n\n"
+                + (f"Content-Type: {_ct_for(poc['body'])}\n\n"
                    f"{poc['body']}" if poc.get("body") else "")
             ) + "</pre>\n"
             "<h3>3.3 Replayable curl</h3>\n"
@@ -760,6 +1224,9 @@ def _poc_section_html(f: dict, sessions: list[dict]) -> str:
             "<pre>" + _e(f"HTTP/1.1 {poc.get('status') or '?'}\n")
             + _e((poc.get("resp_body") or "(no body captured)")[:1200])
             + "</pre>"
+            # A17 C2 (Phase 4): the stored ESCAPING CHECK line (additive).
+            + (f"<p>ESCAPING CHECK: {_e(poc['escaping'])}</p>"
+               if poc.get("escaping") else "")
         )
     h = "<h3>3.2 Exact requests</h3>"
     for i, s in enumerate(sessions, 1):
@@ -767,7 +1234,7 @@ def _poc_section_html(f: dict, sessions: list[dict]) -> str:
               "<pre>" + _e(
                   f"{s.get('method')} {s.get('url')}\n"
                   + (f"Cookie: {s['cookie']}\n" if s.get("cookie") else "")
-                  + (f"Content-Type: application/x-www-form-urlencoded\n\n"
+                  + (f"Content-Type: {_ct_for(s['body'])}\n\n"
                      f"{s['body']}" if s.get("body") else "")
               ) + "</pre>")
     h += ("<h3>3.3 Replayable curls (one per session)</h3><pre>"
@@ -776,6 +1243,11 @@ def _poc_section_html(f: dict, sessions: list[dict]) -> str:
               + _e(_curl(s))
               for i, s in enumerate(sessions)
           )
+          # A17 C4 (Phase 4): additive cookie-hygiene note — the
+          # A14-pinned `-b` cookie lines above stay EXACT.
+          + ("\nSession cookie shown for replay; replace with your own "
+             "member-session cookie of equivalent privilege."
+             if any(s.get("cookie") for s in sessions) else "")
           + "</pre>")
     h += "<h3>3.4 Server responses (truncated)</h3>"
     for i, s in enumerate(sessions, 1):
@@ -796,6 +1268,35 @@ def _html(site: dict, day: str, generated: str, f: dict) -> str:
     score_s = f"{float(score):.1f}" if score not in (None, "") else "n/a"
     color = {"CRITICAL": "#b91c1c", "HIGH": "#c2410c",
              "MEDIUM": "#a16207"}.get(sev, "#15803d")
+    # A17 Phase 4 (C1/C4) — derived render values (additive only; the
+    # A13/A16 html renderings stay byte-identical).
+    c1 = None if dual else _c1_cvss_line(f, claims["authed"])
+    if c1:
+        sev_line_html = (f"<b>{_e(c1['label'])} — CVSS {c1['score']:.1f}</b> "
+                         f"<code>{_e(c1['vector'])}</code>")
+        rating_html = f"<p>{_e(c1['rating_line'])}</p>"
+    else:
+        sev_line_html = (f"<b>{_e(sev)} — CVSS {score_s}</b> "
+                         f"<code>{_e(f.get('cvss_vector') or '')}</code>")
+        rating_html = ""
+    c4_html = ""
+    if dual and (f.get("category") or "") == "idor":
+        c4_html = (
+            f"<p>Severity rationale: {_e(sev)} (business rating — bulk PII "
+            f"/ object-table exposure) vs CVSS base {score_s} "
+            f"({_e(_sev_band(float(score) if score not in (None, '') else 0.0))})"
+            f"</p>")
+    if dual:
+        method_html = (
+            "<li><b>Method:</b> detection-only, non-destructive — "
+            "dual-session object-level probe (two member sessions, same "
+            "object identifier, response-hash equality after volatile "
+            "stripping); no data extracted, no state changed.</li>")
+    else:
+        method_html = (
+            "<li><b>Method:</b> detection-only, non-destructive — "
+            "single-quote probe and inert marker only; no data extracted, "
+            "no state changed.</li>")
 
     def li(items):
         return "".join(f"<li>{_e(x)}</li>" for x in items)
@@ -806,11 +1307,35 @@ def _html(site: dict, day: str, generated: str, f: dict) -> str:
     # A16 Scope 5: class evidence rendered verbatim in <pre> for A16
     # categories only (never a literal ``` fence — the captured evidence
     # carries none); injection/idor html is byte-identical to A13/A14/A15.
-    if (f.get("category") or "") in ("lfi", "ssrf", "oredir"):
+    if (f.get("category") or "") in ("lfi", "ssrf", "oredir",
+                                    "jsonsqli", "jsonxss"):
         poc_section += (
             "<h3>3.5 Class evidence (captured verbatim)</h3>"
             "<pre>" + _e((f.get("evidence") or "").strip()) + "</pre>"
         )
+    # A17 C3 (Phase 4): the SSRF SELF-CONTAINED REPLAY section (additive,
+    # SSRF category only — the A16 SSRF needles stay present unchanged).
+    # R1 BUG-2: one EXECUTABLE-AS-PRINTED block — background launcher,
+    # bounded wait on the port file, PORT=$(cat ...), curl (never a
+    # literal ``` fence).
+    if (f.get("category") or "") == "ssrf":
+        sr = _ssrf_replay(f, poc)
+        if sr:
+            poc_section += (
+                "<h3>3.6 SELF-CONTAINED REPLAY (canary)</h3>"
+                "<p>The canary is a scanner-side loopback one-shot "
+                "listener. The launcher runs as a BACKGROUND job: it "
+                "binds 127.0.0.1 on a free port, writes the chosen free "
+                "port to " + _e(_SSRAF_PORT_FILE) + " IMMEDIATELY "
+                "(flushed before serving), serves the pinned token on "
+                "/vh-ssrf-canary, and closes after 1 hit or 15 s. Run "
+                "the block below EXACTLY AS PRINTED (bounded wait until "
+                "the port file is non-empty, then PORT=$(cat ...), then "
+                "the curl to the endpoint with the canary URL).</p>"
+                "<pre>" + _e(sr["replay"]) + "</pre>"
+                "<p>Expected canary hit line:</p>"
+                "<pre>" + _e(sr["expected"]) + "</pre>"
+            )
     h = f"""<!doctype html><html><head><meta charset="utf-8">
 <title>{_e(f.get('title') or 'Vulnerability')}</title>
 <style>
@@ -840,14 +1365,14 @@ font-size:12px;color:#6b7280}}
 </div>
 <h2>Scope & Assets</h2>
 <ul>
-<li><b>Target:</b> {_e(site.get('url'))}</li>
-<li><b>Date:</b> {_e(day)}</li>
 <li><b>Assessor:</b> CVE Hunter (automated, detection-only scan) — PoC verified by human review</li>
 <li><b>In-scope assets:</b> {_e(claims['scope'])}</li>
-<li><b>Method:</b> detection-only, non-destructive — single-quote probe and inert marker only; no data extracted, no state changed.</li>
+{method_html}
 </ul>
 <h2>1. Severity</h2>
-<p><b>{_e(sev)} — CVSS {score_s}</b> <code>{_e(f.get('cvss_vector') or '')}</code></p>
+{sev_line_html}
+{rating_html}
+{c4_html}
 <p>CWE: {_e(f.get('cwe') or '')} &middot; OWASP: {_e(f.get('owasp') or '')}</p>
 <p>{_e(f.get('description') or '')}</p>
 <h2>2. Business Impact</h2>

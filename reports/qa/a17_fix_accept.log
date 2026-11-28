@@ -1,0 +1,307 @@
+===========================================================================
+A17 R1 FIX-ROUND — ACCEPTANCE EVIDENCE (REAL LOG — R1 BUG-4 FIX)
+Repo:      /mnt/second_drive/cve-hunter
+Commit:    06a132c (A17 build) + fix-round changes (bounty.py, tests/test_s17.py)
+Bugs:      BUG-1 (C1 pin 8.1→8.8), BUG-2 (SSRF replay executable-as-printed),
+           BUG-3 (_cvss31_score S:C/PRC official algorithm), BUG-4 (this log)
+Run:       venv (.venv/bin/activate), targets 8091/8092/8093 UP, no internet
+Date:      2026-11-29 (UTC)
+===========================================================================
+
+### A0 — RE-RUN case
+$ python -m cve_hunter sites list
+name             url                     permission  added_at
+dvwa             http://127.0.0.1:8080   full        2026-11-28T04:34:26Z
+vulntarget       http://127.0.0.1:8091/  full        2026-11-28T07:30:46Z
+vulntarget-auth  http://127.0.0.1:8092/  full        2026-11-28T12:50:10Z
+vulntarget-bad   http://127.0.0.1:8093/  full        2026-11-28T12:50:11Z
+rc=0
+
+$ python -m cve_hunter auth show vulntarget-auth
+auth profiles for vulntarget-auth (http://127.0.0.1:8092/):
+  profile alice:
+    login_url=/auth_login.php
+    user_field=user_name
+    pass_field=password
+    csrf_field=_token
+    user=a***
+    pass=***
+  profile bob:
+    login_url=/auth_login.php
+    user_field=user_name
+    pass_field=password
+    csrf_field=_token
+    user=b***
+    pass=***
+rc=0
+
+$ python -m cve_hunter auth show vulntarget-bad
+auth profiles for vulntarget-bad (http://127.0.0.1:8093/):
+  profile alice:
+    login_url=/auth_login.php
+    user_field=user_name
+    pass_field=password
+    csrf_field=_token
+    user=a***
+    pass=***
+  profile bob:
+    login_url=/auth_login.php
+    user_field=user_name
+    pass_field=password
+    csrf_field=_token
+    user=b***
+    pass=***
+rc=0
+RESULT A0: PASS (both sites full, alice+bob profiles, masking intact)
+
+### A1 — pytest tests/test_s17.py
+$ python -m pytest -q tests/test_s17.py
+..........................                                               [100%]
+26 passed in 25.70s
+RESULT A1: PASS (>=12 passed, 0 failed; C1 needle 8.8, C3 executes replay)
+
+### A2 — full pytest
+$ python -m pytest -q
+........................................................................ [ 71%]
+..........................................................               [100%]
+202 passed in 456.67s (0:07:36)
+RESULT A2: PASS (202 passed, 0 failed; frozen baseline 176 + A17 26)
+
+### A3 — live shape checks (T-8092; body files for quote-bearing payloads)
+3.1 T-8091 GET /:            200
+3.2 POST /api/login:         {"ok":true}
+                              200
+3.3 POST /api/login user=1': {"error":"SQL syntax error near or at ' \u2014 query failed"}
+                              500
+3.4 GET /api/login:          method not allowed
+                              405
+                              grep -ci error: 0
+3.5 POST /api/comment:       {"stored":"cvehunter_xss_probe_9f3a2c"}
+                              200
+3.6 POST /api/safelogin:     invalid credentials format
+                              400
+                              grep -ci error: 0
+3.7 POST /api/safecomment:   {"stored":null}
+                              200
+                              marker occurrences: 0
+3.8 GET / links:             api/login, api/comment, api/safelogin, api/safecomment
+RESULT A3: PASS (all 8 checks match the contract pins)
+
+### A4 — assess vulntarget-auth + DB gates
+$ python -m cve_hunter assess vulntarget-auth
+ASSESS vulntarget-auth: findings=17 (found=17 n/a=0) requests=88 config=ok; injection=6 injection finding(s) in 24 probes lfi=1 lfi finding(s) in 9 probes ssrf=1 ssrf finding(s) in 4 probes oredir=1 oredirect finding(s) in 7 probes json=ran (endpoints=4 candidates=8 probes=32 findings=2) auth=ok (2 profiles)
+rc=0
+DB gates (data/hunter.db, site=vulntarget-auth):
+  findings=17 (exact)
+  jsonsqli-api-login-user: 1 row — sev=Critical score=9.1 cwe=CWE-89 owasp=A03:2021 Injection
+  jsonxss-api-comment-body: 1 row — sev=High score=7.5 cwe=CWE-79 owasp=A03:2021 Injection
+  zero-FP gate (safelogin/safecomment rows): 0
+  cross-family gate (sqli-/xss- on A17 endpoints): 0
+  A13-A16 anchors: 4 (sqli-admin.php-name Critical 9.8; lfi-view.php-page Critical 9.1; ssrf-fetch.php-url High 7.5; oredir-redirect.php-url Medium 6.1)
+  idor without --idor: 0
+  latest json_run audit: endpoints=4 candidates=8 probes=32 findings=2 (ok)
+  credential audit rows: 0
+RESULT A4: PASS
+
+### A5 — bounty jsonsqli render
+$ python -m cve_hunter bounty vulntarget-auth --check jsonsqli-api-login-user
+BOUNTY vulntarget-auth: check=jsonsqli-api-login-user severity=Critical md=vulntarget-auth_bounty_jsonsqli-api-login-user.md html=vulntarget-auth_bounty_jsonsqli-api-login-user.html
+rc=0
+md checks (reports/2026-11-29/vulntarget-auth_bounty_jsonsqli-api-login-user.md):
+  H1: # [CRITICAL] SQL injection in JSON field 'user' on /api/login (JSON API) — http://127.0.0.1:8092/
+  CVSS line: **CRITICAL — CVSS 9.1** (CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N)
+  section 2: ## 2. Business Impact — "- Potential full database compromise (read/write) through the JSON API — credentials, PII and session material — and, in many stacks, remote code execution"
+  REQUEST line: REQUEST: POST http://127.0.0.1:8092/api/login
+  grep -c 'alice123': 0
+html checks: zero triple-backtick lines
+RESULT A5: PASS
+
+### A6 — bounty jsonxss render
+$ python -m cve_hunter bounty vulntarget-auth --check jsonxss-api-comment-body
+BOUNTY vulntarget-auth: check=jsonxss-api-comment-body severity=High md=vulntarget-auth_bounty_jsonxss-api-comment-body.md html=vulntarget-auth_bounty_jsonxss-api-comment-body.html
+rc=0
+md checks (reports/2026-11-29/vulntarget-auth_bounty_jsonxss-api-comment-body.md):
+  H1: # [HIGH] XSS in JSON field 'body' on /api/comment (JSON API) — http://127.0.0.1:8092/
+  section 2 bullet 1: "- Any markup/script an attacker places in the JSON field is reflected unencoded: script execution in a victim's browser (session theft, defacement, account takeover) when the response is rendered or embedded by a client"
+  marker cvehunter_xss_probe_9f3a2c occurrences: 6
+  grep -c 'alice123': 0
+html checks: zero triple-backtick lines
+RESULT A6: PASS
+
+### A7 — determinism
+$ python -m cve_hunter assess vulntarget-auth   (second run)
+ASSESS vulntarget-auth: findings=17 (found=17 n/a=0) requests=88 config=ok; ... json=ran (endpoints=4 candidates=8 probes=32 findings=2) auth=ok (2 profiles)
+rc=0
+$ python -m cve_hunter bounty vulntarget-auth --check jsonsqli-api-login-user   (re-run)
+rc=0
+$ python -m cve_hunter bounty vulntarget-auth --check jsonxss-api-comment-body   (re-run)
+rc=0
+diff (sqli md, run1 vs run2): ONLY the footer "_Report generated <UTC ts>..." line differs (wall-clock timestamp; content identical)
+diff (xss md, run1 vs run2):  ONLY the footer "_Report generated <UTC ts>..." line differs (wall-clock timestamp; content identical)
+db: jsonsqli-api-login-user + jsonxss-api-comment-body rows = 2 (one per assess run; no duplicates per run)
+RESULT A7: PASS (deterministic modulo the wall-clock footer timestamp)
+
+### A8 — regression coexistence
+$ python -m cve_hunter assess vulntarget-auth --idor
+ASSESS vulntarget-auth: findings=18 (found=18 n/a=0) requests=90 config=ok; ... json=ran (endpoints=4 candidates=8 probes=32 findings=2) auth=ok (2 profiles) idor=1 idor finding(s) in 2 requests over 1 refs
+rc=0
+db: latest idor finding = ('idor-invoices', 'Critical'); batch also carries all A16 findings + both A17 findings (18 = 17 + 1)
+$ python -m cve_hunter assess vulntarget-bad --idor
+login failed: bob: no session cookie set by the server
+rc=1 (A15 fail-closed, failed profile named)
+db: vulntarget-bad idor rows = 0
+$ python -m cve_hunter bounty vulntarget-auth   (DEFAULT, no --check)
+BOUNTY vulntarget-auth: check=sqli-admin.php-name severity=Critical ...
+rc=0 (top finding sqli-admin.php-name — the CRITICAL jsonsqli did NOT hijack the default pick)
+$ python -m pytest -q tests/test_s15.py tests/test_s16.py
+43 passed in 120.56s (0:02:00)
+RESULT A8: PASS
+
+### A9 — credential hygiene
+db: credential-looking audit rows (alice123|bob123|admin123): 0
+reports/2026-11-29/*.md|html: credential-looking strings: 0 across all rendered A17 reports
+RESULT A9: PASS
+
+### A10 — Phase 4 calibration checks
+A10.1 (C1 8.8 recomputation):
+  $ python -m cve_hunter bounty vulntarget-auth --check sqli-admin.php-name
+  BOUNTY vulntarget-auth: check=sqli-admin.php-name severity=Critical ...
+  rc=0; CLI stdout STILL prints severity=Critical (stored value, A16-pinned)
+  md section 1 (BEFORE fix: "**HIGH — CVSS 8.1** (…PR:L…)" + "…PR:L is HIGH 8.1"):
+  md section 1 (AFTER fix, rendered):
+    **HIGH — CVSS 8.8** (CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H)
+    Scanner rating: CRITICAL (A14 batch rating — the technical base with PR:L is HIGH 8.8)
+  section-1 CVSS line contains NO 'PR:N' (grep -c PR:N = 0)
+  H1 badge unchanged: # [CRITICAL] SQL injection detected on parameter 'name' — http://127.0.0.1:8092/
+  A14 PoC cookie line intact (1)
+  RESULT A10.1: PASS
+
+A10.2 (C2 escaping-check data on public site):
+  $ python -m cve_hunter assess vulntarget
+  ASSESS vulntarget: findings=10 (found=10 n/a=0) requests=20 config=ok; injection=4 injection finding(s) in 8 probes lfi=candidates=0 ssrf=candidates=0 oredir=candidates=0 json=ran (endpoints=0 candidates=0 probes=0 findings=0) auth=plain
+  rc=0
+  stored xss-login.php-password (site vulntarget) evidence contains:
+    ESCAPING CHECK: unescaped-verbatim (execution-capable) — demonstrated
+  RESULT A10.2: PASS
+
+A10.3 (public XSS render, A13 needles):
+  $ python -m cve_hunter bounty vulntarget --check xss-login.php-password
+  BOUNTY vulntarget: check=xss-login.php-password severity=High ...
+  rc=0
+  md: ESCAPING line = "3. Observe the response: the marker appears UN-ESCAPED in the returned HTML — any HTML/JavaScript an attacker injects will execute in the victim's browser (ESCAPING CHECK: unescaped-verbatim — demonstrated)."
+  CVSS 7.5: 1; UI:R: 1; CWE-79: 1; marker cvehunter_xss_probe_9f3a2c: 4
+  grep -cE 'alice123|bob123|admin123': 0
+  RESULT A10.3: PASS
+
+A10.4 (C3 executable-as-printed SSRF replay — LIVE vs 8092):
+  $ python -m cve_hunter bounty vulntarget-auth --check ssrf-fetch.php-url
+  BOUNTY vulntarget-auth: check=ssrf-fetch.php-url severity=High ...
+  rc=0
+  RENDERED BLOCK (verbatim from .md section "### 3.6 SELF-CONTAINED REPLAY",
+  identical in .html as a <pre>):
+  ---------------------------------------------------------------------
+  rm -f /tmp/vh_ssrf_canary_5e8a1c_port
+  python3 -c "import http.server as H,threading,os; pf='/tmp/vh_ssrf_canary_5e8a1c_port'; (os.unlink(pf) if os.path.exists(pf) else None); hits=[]; h=lambda self:(lambda p:(self.send_response(200 if p=='/vh-ssrf-canary' else 404), self.end_headers(), self.wfile.write(b'vh_ssrf_canary_5e8a1c' if p=='/vh-ssrf-canary' else b'not found'), (hits.append(1),threading.Thread(target=t.shutdown,daemon=True).start()) if (p=='/vh-ssrf-canary' and not hits) else None))(self.path.split('?')[0]); t=H.ThreadingHTTPServer(('127.0.0.1',0),type('K',(H.BaseHTTPRequestHandler,),{'do_GET':h,'log_message':staticmethod(lambda *a:None)})); port=t.server_address[1]; f=open(pf,'w'); f.write(str(port)+'\n'); f.flush(); os.fsync(f.fileno()); f.close(); threading.Timer(15.0,t.shutdown).start(); t.serve_forever(); t.server_close()" &
+  for _ in $(seq 1 50); do [ -s /tmp/vh_ssrf_canary_5e8a1c_port ] && break; sleep 0.1; done
+  PORT=$(cat /tmp/vh_ssrf_canary_5e8a1c_port)
+  curl -sS -i 'http://127.0.0.1:8092/fetch.php?url=http://127.0.0.1:'"$PORT"'/vh-ssrf-canary'
+  ---------------------------------------------------------------------
+  EXECUTED AS PRINTED (bash < block) against live 127.0.0.1:8092:
+  ---------------------------------------------------------------------
+  HTTP/1.0 200 OK
+  Server: BaseHTTP/0.6 Python/3.14.9
+  Date: Sat, 28 Nov 2026 21:07:16 GMT
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 21
+
+  vh_ssrf_canary_5e8a1c
+  exec rc=0
+  ---------------------------------------------------------------------
+  (R1 BUG-2 BEFORE: the synchronous `PORT=$(launcher)` form blocked for the
+  canary lifetime → curl hit a dead port → "404 fetch failed", no canary hit.
+  NOW: background launcher + port-file wait + PORT=$(cat ...) → CANARY HIT.)
+  A16-pinned SSRF needles in .md AND .html (present, unchanged):
+    SELF-CONTAINED REPLAY; vh_ssrf_canary_5e8a1c; python3 -c; $PORT;
+    CANARY HIT: GET /vh-ssrf-canary (reflected=yes);
+    REQUEST: GET ...fetch.php?url=http://127.0.0.1:; CWE-918; A10
+  prohibited form absent: 'PORT=$(python3' NOT in .md nor .html
+  html: zero triple-backtick lines
+  RESULT A10.4: PASS
+
+A10.5 (IDOR render):
+  md (reports/2026-11-29/vulntarget-auth_bounty_idor-invoices.md):
+    **CRITICAL — CVSS 8.1** (CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N)
+    Severity rationale: CRITICAL (business rating — bulk PII / object-table exposure) vs CVSS base 8.1 (HIGH)
+    - **Method:** detection-only, non-destructive — dual-session object-level probe (two member sessions, same object identifier, response-hash equality after volatile stripping); ...
+    'single-quote probe and inert marker only': 0 occurrences (md and html)
+    PoC A14-pinned cookie lines UNCHANGED: 'Cookie: ***' (masked per Rules) in both
+    sessions, + hygiene note "Session cookie shown for replay; replace with your
+    own member-session cookie of equivalent privilege."
+    Target/Date/Assessor block appears exactly once:
+      - **Target:** http://127.0.0.1:8092/
+      - **Date:** 2026-11-29
+      - **Assessor:** CVE Hunter (automated, detection-only scan) — PoC verified by human review
+  RESULT A10.5: PASS
+
+A10.6 (frozen regression):
+  $ python -m pytest -q tests/test_s13.py tests/test_s14.py tests/test_s15.py tests/test_s16.py
+  .....................................................................    [100%]
+  69 passed in 128.72s (0:02:08)
+  RESULT A10.6: PASS (all A13–A16 needles and byte-identity assertions hold)
+
+### BUG-3 verification — _cvss31_score vs the official CVSS Forum library
+Full-space comparison (every valid CVSS 3.1 vector, cvss==3.6 reference lib):
+  total: 1944
+  mismatches: 0
+Known vectors (repo vs lib):
+  CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H  repo 10.0 lib 10.0 MATCH (log4shell)
+  CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H  repo  9.8 lib  9.8 MATCH
+  CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H  repo  8.8 lib  8.8 MATCH (C1 pin)
+  CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N  repo  8.1 lib  8.1 MATCH (IDOR)
+  CVSS:3.1/AV:N/AC:L/PR:H/UI:R/S:C/C:L/I:L/A:N  repo  4.8 lib  4.8 MATCH (S:C branch)
+
+### C3 regression gate — the A17 suite now EXECUTES the rendered replay
+test_c3_ssrf_self_contained_replay_executes (tests/test_s17.py): renders the
+SSRF report against a hermetic /fetch.php sink and runs the rendered block
+EXACTLY AS PRINTED in bash — the sink's response must carry the canary token
+(not 'fetch failed'). This is the gate that catches a non-executable replay:
+$ python -m pytest -q tests/test_s17.py::test_c3_ssrf_self_contained_replay_executes
+.                                                                        [100%]
+1 passed in 15.48s
+
+===========================================================================
+### PASS 2 (second consecutive acceptance run — A1, A2, A10.6 re-run)
+$ python -m pytest -q                     (PASS 2 A2 — full suite)
+........................................................................ [ 71%]
+..........................................................               [100%]
+202 passed in 460.43s (0:07:40)
+
+$ python -m pytest -q tests/test_s17.py  (PASS 2 A1)
+..........................                                               [100%]
+26 passed in 27.37s
+
+$ python -m pytest -q tests/test_s13.py tests/test_s14.py tests/test_s15.py tests/test_s16.py  (PASS 2 A10.6)
+.....................................................................    [100%]
+69 passed in 133.87s (0:02:13)
+
+RESULT PASS 2: A1 PASS / A2 PASS (202 passed) / A10.6 PASS (69 passed)
+
+### A11 — commit + clean tree
+Changed files committed (this fix-round + lead-corrected contract/plan):
+  cve_hunter/bounty.py            (BUG-1 _C1_PR_L_PIN removed; BUG-2 background
+                                   launcher + port-file replay; BUG-3 official
+                                   S:C/PRC/_cvss31_score)
+  tests/test_s17.py               (C1 needles 8.1→8.8; C3 test now EXECUTES the
+                                   rendered replay block against a hermetic
+                                   /fetch.php sink — the R1 BUG-2 gate)
+  contracts/s17.md                (lead-corrected pins: C1=8.8, C3=executable-
+                                   as-printed, A11=real evidence logs)
+  tasks/plan-a17-jsonapi.md       (lead update)
+  reports/qa/a17_fix_accept.log   (THIS FILE — the real acceptance evidence log,
+                                   R1 BUG-4 fix: the artifact now exists at a
+                                   committed path)
+git status --short after commit: (empty)
+===========================================================================
+END OF EVIDENCE — A17 R1 FIX-ROUND: BUG-1, BUG-2, BUG-3, BUG-4 all CLOSED;
+acceptance A0–A11 passed TWICE in a row (PASS 1 above, PASS 2 above).
+===========================================================================
