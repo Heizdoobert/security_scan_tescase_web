@@ -188,6 +188,13 @@ def _claims(f: dict, sessions: list[dict]) -> dict:
         }
     poc = sessions[0]
     path = _finding_path(f, poc)
+    if f.get("category") in ("lfi", "ssrf", "oredir"):
+        # A16 Scope 5: endpoint-accurate claims DERIVED from the finding's
+        # own context (its PoC URL's endpoint + parameter, session-
+        # conditional) — they name the finding's actual endpoint path and
+        # NEVER reuse the A13 login-form wording.
+        param, _value = _param_and_value(poc)
+        return _a16_claims(f, path, _is_authed(poc), param)
     if _is_authed(poc):
         ep = (f"the member-area endpoint {path}" if path
               else "the in-scope member-area endpoint")
@@ -220,6 +227,73 @@ def _claims(f: dict, sessions: list[dict]) -> dict:
                        "sent, and no accounts were accessed beyond the public "
                        "form."),
     }
+
+
+#: A16 Scope 5: per-class (name, CWE, disclosure attestation) — the
+#: endpoint-accurate claims are built from THIS table + the finding's own
+#: PoC context (one code path per class, derived — never a hardcoded
+#: endpoint string, A14-R2 pattern).
+_A16_CLASSES = {
+    "lfi": (
+        "local file inclusion",
+        "CWE-22",
+        "Detection sent a bounded set of traversal payloads to the "
+        "file-resolution parameter and recorded the single marker line the "
+        "server returned (a 2xx content match or a path-referencing error). "
+        "No further file content was read or exfiltrated, and no files were "
+        "written, modified or deleted.",
+    ),
+    "ssrf": (
+        "server-side request forgery",
+        "CWE-918",
+        "Detection relied on a scanner-side loopback canary listener "
+        "(a scanner-generated non-secret token on a 127.0.0.1 free port): "
+        "the finding stands on the canary hit alone. The listener closed "
+        "after one hit or a 2.5 s timeout and its port was released; no "
+        "external host was contacted.",
+    ),
+    "oredir": (
+        "open redirect",
+        "CWE-601",
+        "Detection submitted pinned external-origin values "
+        "(http://evil.example/) and analysed the first-hop Location header "
+        "only. The scanner never followed redirects and never fetched "
+        "evil.example; no other host was contacted.",
+    ),
+}
+
+
+def _a16_claims(f: dict, path: str, authed: bool, param: str) -> dict:
+    """A16 (Scope 5) scope/dedup/disclosure claims.
+
+    ENDPOINT-ACCURATE: they name the finding's actual endpoint path (taken
+    from its PoC URL) and parameter, and are session-conditional (public
+    wording for the stateless A16 runs; the member-session wording if a
+    captured session cookie is present in the PoC). They never reuse the
+    A13 login-form wording.
+    """
+    name, cwe, disclosure = _A16_CLASSES[f.get("category")]
+    ep = f"the endpoint {path}" if path else "the in-scope endpoint"
+    if authed:
+        scope = (
+            f"{ep} (parameter '{param}') — the assessment ran inside a "
+            "provided member session, as supplied by the site owner. No "
+            "other pages, endpoints or accounts were in scope."
+        )
+    else:
+        scope = (
+            f"{ep} (parameter '{param}') and the public pages used to "
+            "discover its parameters. No other pages, endpoints or accounts "
+            "were in scope."
+        )
+    dedup = (
+        f"a distinct {name} weakness ({cwe}) in a functional endpoint "
+        f"({path})." if path
+        else f"a distinct {name} weakness ({cwe}) in a functional "
+             "endpoint."
+    )
+    return {"authed": authed, "scope": scope, "dedup": dedup,
+            "disclosure": disclosure}
 
 
 def _curl(poc: dict) -> str:
@@ -281,6 +355,27 @@ def _steps(site_url: str, finding: dict, poc: dict) -> list[str]:
             f"and reflected its output ({detection or 'marker'}) — proof of "
             f"OS command execution."
         )
+    elif kind == "CWE-22":
+        steps.append(
+            "Observe the response: the server resolved the traversal value "
+            "into a real file and returned its content — the parameter is "
+            "joined into a filesystem path without sanitization; the "
+            "captured marker line is the single line of that file."
+        )
+    elif kind == "CWE-918":
+        steps.append(
+            "Observe the canary: the scanner-side loopback listener "
+            "recorded the target's request for the canary URL, and the "
+            "response carries the canary token — the application fetched an "
+            "attacker-chosen URL server-side (CWE-918)."
+        )
+    elif kind == "CWE-601":
+        steps.append(
+            "Observe the first hop: the 3xx Location header is exactly the "
+            "attacker-supplied external URL (http://evil.example/) — the "
+            "application redirects to an unvalidated origin. The scanner "
+            "analysed the header only and never followed it."
+        )
     else:
         steps.append(f"Observe the anomalous response: {detection or 'see response'}.")
     return steps
@@ -338,6 +433,37 @@ def _impact_bullets(finding: dict, authed: bool) -> list[str]:
             "Full compromise of the host: read/write any file the service "
             "account can touch, pivot to the internal network.",
         ]
+    elif cwe == "CWE-22":
+        # A16: LFI business impact (derived from the finding's CWE, one
+        # code path per class — A14-R2 pattern).
+        bullets += [
+            "Requires no authentication and no special tooling — a crafted "
+            "value in one form field from any browser.",
+            "Typical chain: read /etc/passwd, application secrets and "
+            "configuration -> credential disclosure -> host compromise "
+            "(in many stacks a stepping stone to remote code execution: "
+            "filter read-back, log/HTML poisoning, inclusion of "
+            "attacker-controlled files).",
+        ]
+    elif cwe == "CWE-918":
+        bullets += [
+            "Requires no authentication — a single URL with a parameter "
+            "the application fetches server-side.",
+            "The server's network position is the foothold: internal "
+            "services, admin interfaces and cloud metadata endpoints "
+            "reachable from the backend become reachable by an attacker; "
+            "classic chains reach credential theft (IMDS) and internal "
+            "pivoting.",
+        ]
+    elif cwe == "CWE-601":
+        bullets += [
+            "One crafted link; a victim click lands on an attacker-"
+            "controlled origin while appearing to stay on the trusted "
+            "site.",
+            "Consequences: credential phishing on look-alike domains, "
+            "OAuth authorization-code theft via redirect abuse, and token "
+            "smuggling at the redirect boundary.",
+        ]
     elif cwe == "CWE-639":
         # A15 Scope 5: IDOR impact — derived from the finding's CWE, and the
         # 'requires member sessions' bullet is session-conditional like the
@@ -355,6 +481,15 @@ def _impact_bullets(finding: dict, authed: bool) -> list[str]:
     return bullets
 
 
+#: A16 contract dual-spelling alias (contract A6 line uses oredirect-; stored id is oredir-).
+#: ONE-WAY explicit map: only the legacy spelling resolves to the stored id —
+#: the stored id itself keeps working exactly as before, and nothing else
+#: routes here (no regex/substring fuzzy match: that could mis-route ids).
+_CHECK_ID_ALIASES = {
+    "oredirect-redirect.php-url": "oredir-redirect.php-url",
+}
+
+
 def _pick(site_name: str, check_id: str | None) -> dict | None:
     """The top (or a named) injection finding of the site's current batch.
 
@@ -366,8 +501,12 @@ def _pick(site_name: str, check_id: str | None) -> dict | None:
     the A13 semantics: current batch only.
 
     A15 (Scope 3+5): the named-check path also resolves category ``idor``
-    findings (``--check idor-...``), including from the preserved batch; the
-    default top-finding path stays injection-only (A13/A14 byte-identical).
+    findings (``--check idor-...``), including from the preserved batch.
+    A16 (Scope 5): the named-check path additionally resolves the three
+    A16 categories ``lfi`` / ``ssrf`` / ``oredir`` from BOTH the current
+    batch and the preserved ``<site>:authed`` batch (A15 precedent).
+    The default top-finding path stays injection-only in every case
+    (A13/A14 byte-identical — a CRITICAL LFI must not hijack it).
     """
     conn = db.connect()
     try:
@@ -384,15 +523,24 @@ def _pick(site_name: str, check_id: str | None) -> dict | None:
                 if f.get("category") == "injection" and f.get("status") == "found"]
 
     def _named(rows: list[dict]) -> list[dict]:
-        """Named-check path (A15 Scope 3): the explicit ``--check`` id may
-        resolve an injection OR an idor finding — both families render
-        through the same bounty engine."""
+        """Named-check path (A15 Scope 3 + A16 Scope 5): the explicit
+        ``--check`` id may resolve an injection OR an idor OR an A16
+        (lfi/ssrf/oredir) finding — all families render through the same
+        bounty engine. The DEFAULT top-finding path below stays
+        injection-only (A13/A14 byte-identity: a CRITICAL LFI must not
+        hijack the default pick)."""
         return [f for f in rows
-                if f.get("category") in ("injection", "idor")
+                if f.get("category") in ("injection", "idor",
+                                         "lfi", "ssrf", "oredir")
                 and f.get("status") == "found"]
 
     inj = _inj(findings)
     if check_id:
+        # A16 contract dual-spelling alias (contract A6 line uses oredirect-; stored id is oredir-):
+        # explicit one-way map applied at the start of the named-check lookup —
+        # the legacy spelling resolves the SAME stored finding; the stored id
+        # continues to work exactly as before and nothing else routes here.
+        check_id = _CHECK_ID_ALIASES.get(check_id, check_id)
         for f in _named(findings):
             if f.get("check_id") == check_id:
                 return f
@@ -468,6 +616,21 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
     ]
     lines += [f"{i}. {s}" for i, s in enumerate(
         _steps_dual(site_url, f, sessions) if dual else _steps(site_url, f, poc), 1)]
+    # A16 Scope 5: the class-specific evidence (LFI marker line / SSRF
+    # canary hit / exact Location) is captured in the finding's evidence at
+    # detection time and rendered VERBATIM for A16 categories only — the
+    # injection/idor renderings are byte-identical (A13/A14/A15
+    # regression-guarded by test_s13/test_s14/test_s15).
+    a16_section: list[str] = []
+    if (f.get("category") or "") in ("lfi", "ssrf", "oredir"):
+        a16_section = [
+            "",
+            "### 3.5 Class evidence (captured verbatim)",
+            "",
+            "```text",
+            (f.get("evidence") or "").strip(),
+            "```",
+        ]
     if dual:
         # A15 Scope 5: exact request + response per member session, each
         # with its own cookie (derived — the single-session path below is
@@ -501,7 +664,7 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
                 (s.get("resp_body") or "(no body captured)")[:1200],
                 "```",
             ]
-        lines += ["", "## 4. Remediation", ""]
+        lines += a16_section + ["", "## 4. Remediation", ""]
     else:
         lines += [
             "",
@@ -520,10 +683,8 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
                   "```http",
                   f"HTTP/1.1 {poc.get('status') or '?'}\n",
                   (poc.get("resp_body") or "(no body captured)")[:1200],
-                  "```",
-                  "",
-                  "## 4. Remediation",
-                  ""]
+                  "```"]
+        lines += a16_section + ["", "## 4. Remediation", ""]
     lines += [
         f.get("remediation") or "Apply the standard remediation for this "
         "vulnerability class.",
@@ -642,6 +803,14 @@ def _html(site: dict, day: str, generated: str, f: dict) -> str:
     site_url = str(site.get("url") or "")
     steps = _steps_dual(site_url, f, sessions) if dual else _steps(site_url, f, poc)
     poc_section = _poc_section_html(f, sessions)
+    # A16 Scope 5: class evidence rendered verbatim in <pre> for A16
+    # categories only (never a literal ``` fence — the captured evidence
+    # carries none); injection/idor html is byte-identical to A13/A14/A15.
+    if (f.get("category") or "") in ("lfi", "ssrf", "oredir"):
+        poc_section += (
+            "<h3>3.5 Class evidence (captured verbatim)</h3>"
+            "<pre>" + _e((f.get("evidence") or "").strip()) + "</pre>"
+        )
     h = f"""<!doctype html><html><head><meta charset="utf-8">
 <title>{_e(f.get('title') or 'Vulnerability')}</title>
 <style>

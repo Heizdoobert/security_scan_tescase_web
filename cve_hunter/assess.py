@@ -1,12 +1,21 @@
 """``cve-hunter assess`` — run the "cover more" checks and store the findings.
 
-Orchestrates the S12 check families plus the A15 IDOR family against a site:
+Orchestrates the S12 check families, the A15 IDOR family and the A16
+server-side families against a site:
 
 - **config** (security-configuration baseline) — passive/safe, runs under the
   ``recon`` probe class (safe + full).
 - **injection** (detection-only SQLi/XSS/cmd-inj) — active, runs only when the
   gate allows ``exploit_verify`` (permission ``full``); under ``safe`` it is
   skipped with zero requests.
+- **lfi / ssrf / oredirect** (A16, contracts/s16.md Scope 4) — the three
+  server-side probe families (CWE-22 / CWE-918 / CWE-601). They ALWAYS run
+  STATELESS (no session cookie sent, PoC carries no Cookie header) regardless
+  of attached profiles — their endpoints are public; they run under
+  permission ``full`` (like injection) and are SKIPPED with a one-line note
+  under ``safe``. Full deterministic order:
+  config -> injection -> lfi -> ssrf -> oredirect -> idor (idor last, only
+  when --idor eligible).
 - **idor** (A15, contracts/s15.md Scope 3+4) — dual-session IDOR/BOLA,
   opt-in via ``--idor``: runs ONLY when the flag is set, ``>=2`` profiles are
   attached, permission is ``full`` and ``--no-auth`` is NOT set. All profiles
@@ -20,9 +29,13 @@ preserves its batch under ``<site>:authed`` (A14 A5/A6/A7 mechanism —
 contract A7 relies on it for ``bounty --check idor-...`` after an A6
 ``--no-auth`` contrast run). One ``assess`` audit row per run, one
 ``auth_login`` row per profile (``result='ok'/'failed'``, ``detail`` carries
-``profile=<name>`` and never a credential value), and — only on a SUCCESSFUL
-IDOR run — one ``idor_run`` row (``result='ok'``). Fail-closed login failure
-writes NO ``idor_run`` row: the IDOR family never ran (contract A8).
+``profile=<name>`` and never a credential value), one
+``lfi_run``/``ssrf_run``/``oredir_run`` row per A16 family
+(``result='ok'`` with probe/finding counts — ``detail='candidates=0'`` when
+a family found no candidates — or ``result='skipped'`` under ``safe``
+permission), and — only on a SUCCESSFUL IDOR run — one ``idor_run`` row
+(``result='ok'``). Fail-closed login failure writes NO ``idor_run`` row: the
+IDOR family never ran (contract A8).
 No tracebacks on any failure path (spec F15).
 """
 from __future__ import annotations
@@ -51,16 +64,19 @@ def _profile_reason(pname: str, reason: str) -> str:
 
 
 def run_assess(site: dict, no_auth: bool = False, idor: bool = False) -> int:
-    """Run config + injection (+ IDOR when eligible) and persist findings.
+    """Run config + injection + A16 families (+ IDOR when eligible).
 
     Exit 0 assessment stored (even if zero findings), 1 no url / hard
     failure / **login failure (fail-closed)**, 2 gate DENY. Audit rows:
     exactly one ``action='assess```` row plus one ``auth_login`` row per
-    profile used, and one ``idor_run`` row ONLY when the IDOR family
+    profile used, one ``lfi_run``/``ssrf_run``/``oredir_run`` row per A16
+    family (result 'ok' with counts, or 'skipped' under safe permission),
+    and one ``idor_run`` row ONLY when the IDOR family
     actually ran successfully. ``no_auth`` skips all profiles (plain
-    stateless semantics — the IDOR family's pinned skip path); ``idor``
-    opts the family in (it is skipped, with a one-line note, when <2
-    profiles, permission != full, or --no-auth).
+    stateless semantics — the IDOR family's pinned skip path; the A16
+    families are stateless regardless). ``idor`` opts the IDOR family in
+    (it is skipped, with a one-line note, when <2 profiles, permission !=
+    full, or --no-auth).
     """
     from . import checks, injection, session as sessionmod
     from .idor import run_idor
@@ -152,6 +168,38 @@ def run_assess(site: dict, no_auth: bool = False, idor: bool = False) -> int:
         requests += n_req2
         findings.extend(inj_findings)
 
+    # --- A16 server-side families (Scope 4) — ALWAYS STATELESS -----------
+    # Deterministic order (config -> injection -> lfi -> ssrf -> oredirect
+    # -> idor): the three families run after injection and before idor,
+    # stateless (no session cookie — their endpoints are public), under
+    # permission `full` only. Each family logs its own run audit row.
+    from . import lfi as lfi_mod
+    from . import oredirect as oredir_mod
+    from . import ssrf as ssrf_mod
+
+    a16_decision = gate.Gate.check(site, "exploit_verify")
+    a16_notes: list[str] = []
+    for tag, runner in (
+        ("lfi", lfi_mod.run_lfi),
+        ("ssrf", ssrf_mod.run_ssrf),
+        ("oredir", oredir_mod.run_oredirect),
+    ):
+        if isinstance(a16_decision, gate.Deny):
+            a16_notes.append(f"{tag}=skipped (safe permission)")
+            db.log_action(f"{tag}_run", target=name, result="skipped",
+                          detail="gate: safe permission")
+            continue
+        n_req4, a16_findings, a16_note, a16_cands = runner(site)
+        requests += n_req4
+        findings.extend(a16_findings)
+        a16_notes.append(f"{tag}={a16_note}")
+        if a16_cands == 0:
+            a16_detail = "candidates=0"
+        else:
+            a16_detail = (f"candidates={a16_cands} probes={n_req4} "
+                          f"findings={len(a16_findings)}")
+        db.log_action(f"{tag}_run", target=name, result="ok", detail=a16_detail)
+
     # --- idor (A15 Scope 3+4) — dual-session, only when eligible --------
     idor_note = ""
     if idor_eligible and len(sessions) >= 2:
@@ -184,16 +232,19 @@ def run_assess(site: dict, no_auth: bool = False, idor: bool = False) -> int:
     idor_part = ""
     if idor:  # --idor requested -> one-line note (ran or skipped); A14 line
         idor_part = f" idor={idor_note if idor_eligible else idor_skip}"
+    a16_part = " " + " ".join(a16_notes) if a16_notes else ""
     print(
         f"ASSESS {name}: findings={stored} (found={found} n/a={na}) "
-        f"requests={requests} config={cfg_note}; injection={inj_note} "
-        f"auth={auth_note}{idor_part}",
+        f"requests={requests} config={cfg_note}; injection={inj_note}"
+        f"{a16_part} auth={auth_note}{idor_part}",
         flush=True,
     )
     db.log_action(
         "assess", target=name, result="stored",
         detail=(f"stored={stored} found={found} requests={requests} "
-                f"config={cfg_note}; injection={inj_note} auth={auth_note}"
+                f"config={cfg_note}; injection={inj_note}"
+                + (f"; {'; '.join(a16_notes)}" if a16_notes else "")
+                + f"; auth={auth_note}"
                 + (f"; idor={idor_note if idor_eligible else idor_skip}"
                    if idor else "")),
     )
