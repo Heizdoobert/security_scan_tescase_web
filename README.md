@@ -63,6 +63,11 @@ python -m websec_test.main --cve          # bare --cve = scan-all
 
 The digest is delivered to Telegram via Hermes: the agent runs `cve-hunter digest` and forwards the printed text.
 
+Design & QA: the full product spec, the 11 sprint contracts, and the
+independent evaluator evidence for every sprint live in
+[`docs/cve_hunter/`](docs/cve_hunter/) (`brief.md`, `spec.md`,
+`contracts/s1–s11.md`, `qa/s1–s11.md`).
+
 ## Other Useful Flags
 
 - `--secops /path/to/project` runs SAST, dependency, and compliance scans on a codebase.
