@@ -1,0 +1,497 @@
+"""cve-hunter CLI (S1: sites, gate, audit; S2: sync; S3: recon + fingerprinting;
+S4: CVE matching + triage; S5: agent core / hunt; S6: safe PoC / evidence;
+S7: full-permission verification; S9: report history + diff;
+S10: init, scan, scan-all, digest).
+
+Pinned exit codes: 0 success, 1 validation/usage/no-fingerprints, 2 gate DENY,
+3 LLM failure (hunt only) or scan stage failure (S10); scan-all: 2 when any
+site failed (batch completed). No tracebacks on user errors; output is
+deterministic.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import NoReturn
+
+from . import __version__, db, gate
+from .sites import SiteError, find_site, load_sites
+
+
+# ------------------------------------------------------------------- helpers
+
+def _out(msg: str = "") -> None:
+    print(msg, flush=True)
+
+
+def _fail(msg: str) -> NoReturn:
+    print(f"error: {msg}", file=sys.stderr, flush=True)
+    raise SystemExit(1)
+
+
+class _Parser(argparse.ArgumentParser):
+    """argparse whose usage errors exit 1 (pinned), not argparse's default 2."""
+
+    def error(self, message: str) -> NoReturn:  # type: ignore[override]
+        self.print_usage(sys.stderr)
+        _fail(message)
+
+
+def build_parser() -> _Parser:
+    p = _Parser(
+        prog="cve-hunter",
+        description="CVE Hunter — daily website vulnerability scanner",
+    )
+    p.add_argument("--version", action="version", version=f"cve-hunter {__version__}")
+    sub = p.add_subparsers(dest="command")
+
+    sp_sites = sub.add_parser("sites", help="manage the target site list")
+    sp_sites_sub = sp_sites.add_subparsers(dest="sites_command")
+
+    ap = sp_sites_sub.add_parser("add", help="add a site to sites.json")
+    ap.add_argument("url", help="target url (http/https)")
+    ap.add_argument("--name", required=True, help="single-token site name")
+    ap.add_argument("--permission", required=True, help="safe | full")
+    ap.add_argument("--notes", default="", help="optional notes")
+
+    rp = sp_sites_sub.add_parser("remove", help="remove a site (by url or name)")
+    rp.add_argument("ref", help="url or name")
+
+    sp_sites_sub.add_parser("list", help="list all sites")
+
+    hp = sp_sites_sub.add_parser("show", help="show one site as JSON (by url or name)")
+    hp.add_argument("ref", help="url or name")
+
+    gp = sub.add_parser("gate-check", help="ask the permission gate about a probe")
+    gp.add_argument("ref", help="site url or name")
+    gp.add_argument("--probe", required=True,
+                    help="recon | poc_safe | exploit_verify")
+
+    sp_sync = sub.add_parser("sync", help="refresh the CVE cache from the 5 pinned sources")
+    sp_sync.add_argument("--status", action="store_true",
+                         help="show per-source sync status and the STALE warning")
+
+    sp_recon = sub.add_parser("recon", help="safe recon: probe + fingerprint a site (F4)")
+    sp_recon.add_argument("ref", help="site url or name")
+    sp_recon.add_argument("--extra-paths", action="append", default=None,
+                          help="extra paths to probe (comma-separated, repeatable)")
+
+    sp_match = sub.add_parser("match",
+                              help="match the site's fingerprints against the CVE cache + triage (F5, F6)")
+    sp_match.add_argument("ref", help="site url or name")
+
+    hp = sub.add_parser("hunt", help="AI hunt: agent triage of the site's findings (F9)")
+    hp.add_argument("ref", help="site url or name")
+
+    sp_poc = sub.add_parser("poc",
+                           help="safe PoC: pinned read-only probes + evidence capture (F7)")
+    sp_poc.add_argument("ref", help="site url or name")
+
+    sp_verify = sub.add_parser(
+        "verify",
+        help="full-permission verification: bounded signature oracles, full sites only (F8)")
+    sp_verify.add_argument("ref", help="site url or name")
+
+    sp_report = sub.add_parser(
+        "report",
+        help="write the day report: reports/<day>/<site>.md + stable-schema .json (F10, F11)")
+    sp_report.add_argument("ref", help="site url or name")
+
+    sp_diff = sub.add_parser(
+        "diff",
+        help="diff the site's current kept findings vs its previous snapshot batch (F12)")
+    sp_diff.add_argument("ref", help="site url or name")
+
+    up = sub.add_parser("audit", help="print audit_log rows (newest first)")
+    up.add_argument("--last", type=int, default=20, help="max rows (default 20)")
+
+    sub.add_parser(
+        "init",
+        help="first-run setup: config.json + sample sites.json + DB (idempotent)")
+
+    sp_scan = sub.add_parser(
+        "scan",
+        help="full pipeline (recon -> match -> poc -> verify -> report) for one site")
+    sp_scan.add_argument("--site", required=True, help="site url or name")
+
+    sub.add_parser(
+        "scan-all",
+        help="scan every configured site (per-site isolation; a failure never aborts)")
+
+    sp_digest = sub.add_parser(
+        "digest",
+        help="compact per-site digest for the day (offline, files only)")
+    sp_digest.add_argument("--day", default=None,
+                           help="day YYYY-MM-DD (default: today)")
+    return p
+
+
+def _print_table(header: tuple[str, ...], rows: list[tuple[str, ...]]) -> None:
+    if not rows:
+        return
+    widths = [
+        max(len(header[i]), max(len(r[i]) for r in rows))
+        for i in range(len(header))
+    ]
+    _out("  ".join(h.ljust(widths[i]) for i, h in enumerate(header)).rstrip())
+    for r in rows:
+        _out("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
+
+
+def _resolve_site(ref: str) -> dict:
+    site = find_site(load_sites(), ref)
+    if site is None:
+        raise SiteError(f"no site matches {ref!r} (match by url or name)")
+    return site
+
+
+# ----------------------------------------------------------------- commands
+
+def cmd_sites_add(args: argparse.Namespace) -> int:
+    from .sites import add_site
+
+    try:
+        entry = add_site(args.url, args.name, args.permission, args.notes)
+    except SiteError as e:
+        db.log_action("sites_add", target=str(args.url), result="REJECTED", detail=str(e))
+        _fail(str(e))
+    db.log_action(
+        "sites_add",
+        target=entry["url"],
+        result="OK",
+        detail=f"name={entry['name']} permission={entry['permission']}",
+    )
+    _out(f"added {entry['name']} ({entry['url']}) permission={entry['permission']}")
+    return 0
+
+
+def cmd_sites_remove(args: argparse.Namespace) -> int:
+    from .sites import remove_site
+
+    try:
+        site = remove_site(args.ref)
+    except SiteError as e:
+        db.log_action("sites_remove", target=str(args.ref), result="REJECTED", detail=str(e))
+        _fail(str(e))
+    db.log_action(
+        "sites_remove",
+        target=site.get("url", ""),
+        result="OK",
+        detail=f"name={site.get('name')}",
+    )
+    _out(f"removed {site.get('name')} ({site.get('url')})")
+    return 0
+
+
+def cmd_sites_list(args: argparse.Namespace) -> int:
+    sites = load_sites()  # may raise SiteError -> caught in main
+    ordered = sorted(sites, key=lambda s: (str(s.get("added_at", "")), str(s.get("name", ""))))
+    if not ordered:
+        db.log_action("sites_list", result="OK", detail="0 sites")
+        _out("no sites (add one: cve-hunter sites add <url> --name <n> --permission safe|full)")
+        return 0
+    rows = [
+        (str(s.get("name", "")), str(s.get("url", "")), str(s.get("permission", "")), str(s.get("added_at", "")))
+        for s in ordered
+    ]
+    _print_table(("name", "url", "permission", "added_at"), rows)
+    db.log_action("sites_list", result="OK", detail=f"{len(rows)} sites")
+    return 0
+
+
+def cmd_sites_show(args: argparse.Namespace) -> int:
+    site = _resolve_site(args.ref)
+    _out(json.dumps(site, indent=2, sort_keys=True))
+    db.log_action("sites_show", target=site.get("url", ""), result="OK",
+                  detail=f"name={site.get('name')}")
+    return 0
+
+
+def cmd_gate_check(args: argparse.Namespace) -> int:
+    try:
+        site = _resolve_site(args.ref)
+        decision = gate.Gate.check(site, args.probe)
+    except SiteError as e:
+        db.log_action("gate_check", target=str(args.ref), result="ERROR", detail=str(e))
+        _fail(str(e))
+    if isinstance(decision, gate.Allow):
+        db.log_action("gate_check", target=str(site.get("url", "")),
+                      result="ALLOW", detail=f"probe={args.probe}")
+        _out(f"ALLOW {args.probe}")
+        return 0
+    db.log_action("gate_check", target=str(site.get("url", "")),
+                  result="DENY", detail=f"probe={args.probe}; {decision.reason}")
+    _out(f"DENY {args.probe}: {decision.reason}")
+    return 2
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    if args.last < 0:
+        raise SiteError("--last must be >= 0")
+    rows = db.tail_audit(args.last)
+    if not rows:
+        _out("audit log is empty")
+    else:
+        _print_table(
+            ("ts", "action", "target", "result", "detail"),
+            [tuple(r) for r in rows],
+        )
+    db.log_action("audit", result="OK", detail=f"last={args.last}")
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    from . import sync
+
+    if getattr(args, "status", False):
+        return sync.run_status()
+    return sync.run_sync()
+
+
+def _parse_extra_paths(chunks: list[str] | None) -> list[str]:
+    """Each --extra-paths value is a comma list; repeatable. Order + dupes kept."""
+    paths: list[str] = []
+    for chunk in chunks or []:
+        for piece in str(chunk).split(","):
+            piece = piece.strip()
+            if piece:
+                paths.append(piece)
+    return paths
+
+
+def cmd_recon(args: argparse.Namespace) -> int:
+    """Safe recon (F4): gate (fail-closed), then probe + fingerprint + audit."""
+    from . import recon
+
+    site = _resolve_site(args.ref)  # unknown site -> SiteError -> exit 1
+    decision = gate.Gate.check(site, "recon")
+    if isinstance(decision, gate.Deny):
+        # fail-closed: one summary audit row, ZERO http requests (pinned)
+        db.log_action("recon", target=site["name"], result="denied", detail="requests=0")
+        print(f"DENY recon: {decision.reason}", file=sys.stderr, flush=True)
+        return 2
+    return recon.run_recon(site, _parse_extra_paths(args.extra_paths))
+
+
+def cmd_match(args: argparse.Namespace) -> int:
+    """``match`` (F5/F6): fingerprints vs CVE cache, triage, findings upsert.
+
+    Unknown site -> SiteError -> exit 1 (CLI). No fingerprints -> exit 1 with
+    the pinned line; 0 candidates is a success (exit 0).
+    """
+    from . import match
+
+    site = _resolve_site(args.ref)  # unknown site -> SiteError -> exit 1
+    return match.run_match(site)
+
+
+def cmd_hunt(args: argparse.Namespace) -> int:
+    """``hunt`` (F9): the agent triage call — the pinned seam lives in agent.py.
+
+    Unknown site -> pinned line ``UNKNOWN SITE: <input>`` + exit 1. Gate DENY
+    (exit 2), no fingerprints (exit 1) and LLM failure (exit 3) are handled
+    inside ``agent.run_hunt``; no tracebacks (F15).
+    """
+    from . import agent
+
+    sites = load_sites()  # corrupt sites.json -> SiteError -> exit 1 in main
+    site = find_site(sites, args.ref)
+    if site is None:
+        print(f"UNKNOWN SITE: {args.ref}", flush=True)
+        db.log_action("hunt", target=str(args.ref), result="unknown_site", detail="")
+        return 1
+    return agent.run_hunt(site)
+
+
+def cmd_poc(args: argparse.Namespace) -> int:
+    """``poc`` (F7): safe PoC verification — pinned read-only probes + evidence.
+
+    Unknown site -> pinned line ``UNKNOWN SITE: <input>`` + exit 1. Gate DENY
+    (exit 2, ``GATE DENY <site>``, one audit denied row, zero requests),
+    no kept findings (exit 1) and the probe execution are handled inside
+    ``poc.run_poc``; no tracebacks (F15).
+    """
+    from . import poc
+
+    sites = load_sites()  # corrupt sites.json -> SiteError -> exit 1 in main
+    site = find_site(sites, args.ref)
+    if site is None:
+        print(f"UNKNOWN SITE: {args.ref}", flush=True)
+        return 1
+    return poc.run_poc(site)
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    """``verify`` (F8): full-permission verification — the gate is the product.
+
+    Unknown site -> pinned line ``UNKNOWN SITE: <input>`` + exit 1. Gate DENY
+    (exit 2, ``GATE DENY <site>``, ONE audit denied row, zero requests, zero
+    verify_runs rows), no kept findings (exit 1) and the oracle execution
+    are handled inside ``verify.run_verify``; no tracebacks (F15).
+    """
+    from . import verify
+
+    sites = load_sites()  # corrupt sites.json -> SiteError -> exit 1 in main
+    site = find_site(sites, args.ref)
+    if site is None:
+        print(f"UNKNOWN SITE: {args.ref}", flush=True)
+        return 1
+    return verify.run_verify(site)
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    """``report`` (F10/F11): day report writer — pinned MD + stable-schema JSON.
+
+    Unknown site -> pinned line ``UNKNOWN SITE: <input>`` + exit 1 (with the
+    pinned ``unknown_site`` audit row). No fingerprints (exit 1,
+    ``NO FINGERPRINTS for <site>``) and the pinned exactly-one-audit-row
+    side effects are handled inside ``report.run_report``; no tracebacks
+    (F15).
+    """
+    from . import report
+
+    sites = load_sites()  # corrupt sites.json -> SiteError -> exit 1 in main
+    site = find_site(sites, args.ref)
+    if site is None:
+        print(f"UNKNOWN SITE: {args.ref}", flush=True)
+        db.log_action(
+            "report", target=str(args.ref), result="unknown_site",
+            detail=f"input={args.ref}",
+        )
+        return 1
+    return report.run_report(site)
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    """``diff`` (F12): read-only new/fixed/unchanged vs the previous batch.
+
+    Unknown site -> pinned line ``UNKNOWN SITE: <input>`` + exit 1 (with the
+    pinned ``unknown_site`` audit row). No previous snapshot (exit 1,
+    ``NO PREVIOUS RUN for <site>``) and the pinned exactly-one-audit-row
+    side effects are handled inside ``diff.run_diff``; no tracebacks (F15).
+    """
+    from . import diff as diffmod
+
+    sites = load_sites()  # corrupt sites.json -> SiteError -> exit 1 in main
+    site = find_site(sites, args.ref)
+    if site is None:
+        print(f"UNKNOWN SITE: {args.ref}", flush=True)
+        db.log_action(
+            "diff", target=str(args.ref), result="unknown_site",
+            detail=f"input={args.ref}",
+        )
+        return 1
+    return diffmod.run_diff(site)
+
+
+# ------------------------------------------------------------------- S10: init / scan / scan-all / digest
+
+def cmd_init(args: argparse.Namespace) -> int:
+    """``init`` (S10): first-run artifacts — config.json, sample sites.json
+    (only if absent), the DB. Idempotent; exit 0 / 1 (``INIT FAILED:
+    <reason>``, no traceback)."""
+    from . import init as initmod
+
+    return initmod.run_init()
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    """``scan --site <ref>`` (S10): the 5-stage pipeline for one site.
+
+    Unknown site -> pinned ``UNKNOWN SITE: <ref>`` + exit 1 + the pinned
+    ``unknown_site`` audit row (no stage runs). First failed stage ->
+    ``SCAN <site>: FAILED at <stage>`` + exit 3. All ok ->
+    ``SCAN <site>: OK (stages=5)`` + exit 0. Exactly ONE
+    ``action='scan'`` audit row per invocation (pinned result/detail).
+    """
+    from . import scan as scanmod
+
+    sites = load_sites()  # corrupt sites.json -> SiteError -> exit 1 in main
+    site = find_site(sites, args.site)
+    if site is None:
+        print(f"UNKNOWN SITE: {args.site}", flush=True)
+        db.log_action(
+            "scan", target=str(args.site), result="unknown_site",
+            detail=f"input={args.site}",
+        )
+        return 1
+    return scanmod.run_scan(site)
+
+
+def cmd_scan_all(args: argparse.Namespace) -> int:
+    """``scan-all`` (S10): ALL configured sites name-sorted; per-site
+    isolation — any stage failure of one site is caught and the batch
+    CONTINUES; exit 0 (no failures) / 2 (>=1 failed site, batch completed).
+    """
+    from . import scan as scanmod
+
+    sites = load_sites()  # corrupt sites.json -> SiteError -> exit 1 in main
+    return scanmod.run_scan_all(sites)
+
+
+def cmd_digest(args: argparse.Namespace) -> int:
+    """``digest`` (S10): the compact day digest — offline, files only
+    (never the DB, no audit row). Exit 0 digest produced / 1 NO REPORTS
+    (zero configured sites, file not written)."""
+    from . import digest as digestmod
+
+    return digestmod.run_digest(getattr(args, "day", None))
+
+
+# ---------------------------------------------------------------------- main
+
+_HANDLERS = {
+    ("sites", "add"): cmd_sites_add,
+    ("sites", "remove"): cmd_sites_remove,
+    ("sites", "list"): cmd_sites_list,
+    ("sites", "show"): cmd_sites_show,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "sites":
+            handler = _HANDLERS.get(("sites", args.sites_command))
+            if handler is None:
+                _fail("sites subcommand required: add, remove, list, show")
+            return handler(args)
+        if args.command == "gate-check":
+            return cmd_gate_check(args)
+        if args.command == "sync":
+            return cmd_sync(args)
+        if args.command == "recon":
+            return cmd_recon(args)
+        if args.command == "match":
+            return cmd_match(args)
+        if args.command == "hunt":
+            return cmd_hunt(args)
+        if args.command == "poc":
+            return cmd_poc(args)
+        if args.command == "verify":
+            return cmd_verify(args)
+        if args.command == "report":
+            return cmd_report(args)
+        if args.command == "diff":
+            return cmd_diff(args)
+        if args.command == "audit":
+            return cmd_audit(args)
+        if args.command == "init":
+            return cmd_init(args)
+        if args.command == "scan":
+            return cmd_scan(args)
+        if args.command == "scan-all":
+            return cmd_scan_all(args)
+        if args.command == "digest":
+            return cmd_digest(args)
+        parser.print_help()
+        return 1
+    except SiteError as e:
+        _fail(str(e))
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr, flush=True)
+        return 1
+    except Exception as e:  # spec F15: never leak a traceback to the user
+        _fail(f"internal error: {type(e).__name__}: {e}")

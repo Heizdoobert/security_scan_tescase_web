@@ -35,9 +35,10 @@ Source = "https://github.com/Heizdoobert/security_scan_tescase_web"
 
 [project.scripts]
 websec-test = "websec_test.main:main"
+cve-hunter = "cve_hunter.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["websec_test*"]
+include = ["websec_test*", "cve_hunter*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

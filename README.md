@@ -42,6 +42,27 @@ Exit code 1 on failure — CI-ready.
 
 Requires Python 3.10+, mongosh for MongoDB checks.
 
+## CVE Hunter
+
+Daily CVE scan with AI triage and a safe/full permission gate — stdlib-only, delivered as the `cve_hunter` package with its own test suite under `tests/cve_hunter/`.
+
+```bash
+cve-hunter init
+cve-hunter sites add <url> --name <name> --permission safe|full
+cve-hunter scan-all
+cve-hunter report <site>
+cve-hunter digest
+```
+
+Via the websec-test CLI bridge (exit code passes through from CVE Hunter):
+
+```bash
+python -m websec_test.main --cve <site>   # scan one site
+python -m websec_test.main --cve          # bare --cve = scan-all
+```
+
+The digest is delivered to Telegram via Hermes: the agent runs `cve-hunter digest` and forwards the printed text.
+
 ## Other Useful Flags
 
 - `--secops /path/to/project` runs SAST, dependency, and compliance scans on a codebase.

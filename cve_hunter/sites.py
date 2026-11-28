@@ -1,0 +1,156 @@
+"""sites.json handling (spec F1): validation + atomic persistence.
+
+Entry shape: {url, name, permission, notes, added_at}.
+Invalid entries (bad URL, bad permission, duplicate url, duplicate name)
+are rejected with a one-line reason naming the problem (CLI exits 1).
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import urlparse
+
+from . import paths
+
+
+class SiteError(Exception):
+    """One-line, user-facing validation/usage error (exit 1, no traceback)."""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------- validation
+
+def validate_url(url: Any) -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise SiteError("url is empty; expected http(s)://host[/path]")
+    url = url.strip()
+    if any(ord(ch) < 0x20 or ch.isspace() for ch in url):
+        raise SiteError(f"url contains whitespace (got: {url!r})")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise SiteError(f"url must start with http:// or https:// (got: {url})")
+    if not parsed.hostname:
+        raise SiteError(f"url has no valid host (got: {url})")
+    if any(ord(ch) < 0x20 for ch in url):
+        raise SiteError(f"url has control characters (got: {url!r})")
+    return url
+
+
+def validate_name(name: Any) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise SiteError("name is empty; pass a single-token --name")
+    name = name.strip()
+    if any(ch.isspace() for ch in name):
+        raise SiteError(f"name must be a single token (got: {name!r})")
+    return name
+
+
+def validate_permission(perm: Any) -> str:
+    if perm not in ("safe", "full"):
+        raise SiteError(
+            f"permission must be 'safe' or 'full' (got: {perm!r})"
+        )
+    return perm
+
+
+# ------------------------------------------------------------------ file I/O
+
+def load_sites() -> list[dict]:
+    """Read sites.json; missing file means empty list, corrupt file is an error."""
+    path = paths.sites_path()
+    if not path.exists():
+        return []
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as e:
+        raise SiteError(f"cannot read sites.json ({e.strerror or e})")
+    if not raw.strip():
+        return []
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise SiteError(f"sites.json is not valid JSON (line {e.lineno}: {e.msg})")
+    if not isinstance(data, list):
+        raise SiteError("sites.json must contain a JSON list of site objects")
+    for i, entry in enumerate(data):
+        if not isinstance(entry, dict):
+            raise SiteError(f"sites.json entry {i} is not an object")
+    return data
+
+
+def save_sites(sites: list[dict]) -> None:
+    """Write sites.json atomically (temp file + rename), creating dirs."""
+    path = paths.sites_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".sites-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(sites, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# ------------------------------------------------------------------ actions
+
+def find_site(sites: list[dict], ref: str) -> dict | None:
+    """Match a reference (url or name), case-insensitively on the url."""
+    ref_l = ref.strip().lower()
+    for site in sites:
+        if str(site.get("url", "")).lower() == ref_l or str(site.get("name", "")).lower() == ref_l:
+            return site
+    return None
+
+
+def add_site(url: Any, name: Any, permission: Any, notes: str = "") -> dict:
+    """Validate then append a site; rejects duplicates with a named reason."""
+    sites = load_sites()
+    url = validate_url(url)
+    name = validate_name(name)
+    permission = validate_permission(permission)
+    notes = (notes or "").strip()
+
+    url_l = url.lower()
+    for existing in sites:
+        if str(existing.get("url", "")).lower() == url_l:
+            raise SiteError(
+                f"duplicate url: {url} is already listed (as name '{existing.get('name')}')"
+            )
+    for existing in sites:
+        if str(existing.get("name", "")).lower() == name.lower():
+            raise SiteError(
+                f"duplicate name: '{name}' is already used (url {existing.get('url')})"
+            )
+
+    entry = {
+        "url": url,
+        "name": name,
+        "permission": permission,
+        "notes": notes,
+        "added_at": utc_now_iso(),
+    }
+    sites.append(entry)
+    save_sites(sites)
+    return entry
+
+
+def remove_site(ref: str) -> dict:
+    sites = load_sites()
+    site = find_site(sites, ref)
+    if site is None:
+        raise SiteError(f"no site matches {ref!r} (match by url or name)")
+    save_sites([s for s in sites if s is not site])
+    return site

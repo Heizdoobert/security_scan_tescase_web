@@ -8,6 +8,7 @@ from websec_test.results.collector import ResultCollector
 from websec_test.results.models import TestStatus
 from websec_test.results.reporter import Reporter
 from websec_test.engine import Sequence, ModuleAdapter, Blackboard, CheckTreeBuilder
+from websec_test.cve_bridge import run_cve
 
 # Module registry — dynamically discovered from websec_test/modules/
 from websec_test.engine.loader import discover_modules
@@ -37,6 +38,9 @@ def parse_args(argv=None):
     parser.add_argument("-v", "--verbose", action="store_true", help="Increase output verbosity")
     parser.add_argument("--secops", nargs="?", const=".", default=None,
                         help="Run SAST/dependency/compliance scan on a project directory")
+    parser.add_argument("--cve", nargs="?", const="scan-all",
+                        default=None, help="Run CVE Hunter: --cve <site> (one site) or bare "
+                        "--cve (scan-all)")
     parser.add_argument("--dashboard", action="store_true",
                         help="Generate HTML dashboard report")
     parser.add_argument("--open", action="store_true",
@@ -243,6 +247,8 @@ def main():
     args = parse_args()
     if args.secops is not None:
         run_secops(args.secops)
+    elif args.cve is not None:
+        run_cve(args.cve)
     elif args.target:
         run(args)
     else:
