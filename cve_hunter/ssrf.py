@@ -4,7 +4,8 @@ CWE-918, OWASP A10. The strongest proof class of the three: the scanner
 binds its OWN loopback listener and the finding stands on the target
 fetching it.
 
-- **canary** — ``_Canary`` binds ``127.0.0.1:0`` (OS free port), serves the
+- **canary** — ``_Canary`` binds the deterministic ``127.0.0.1:18099``
+  (OS free port only on collision, so detection still runs), serves the
   PINNED token ``vh_ssrf_canary_5e8a1c`` (a scanner-generated non-secret
   constant, allowed in evidence) on path ``/vh-ssrf-canary``, records the
   FIRST request (method, path, User-Agent) and CLOSES after exactly 1 hit
@@ -38,6 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import gate
 from . import paramscan
+from .bounty import _sev_band, derived_score
 from .injection import _decode, _ep, _poc_evidence, _request, _slug
 
 #: pinned scanner-generated canary token (non-secret; allowed in evidence).
@@ -46,6 +48,9 @@ CANARY_TOKEN = "vh_ssrf_canary_5e8a1c"
 CANARY_PATH = "/vh-ssrf-canary"
 #: pinned wait before the canary closes without a hit (≤3 s total lifetime).
 CANARY_TIMEOUT = 2.5
+#: pinned deterministic canary port (byte-stable reports; OS free port is
+#: only the collision fallback in ``_Canary.start()``).
+CANARY_PORT = 18099
 #: PINNED param list (Scope 2) — exact case-insensitive name match.
 PARAMS = ("url", "target", "dest", "fetch", "callback",
           "redirect", "next", "return", "to")
@@ -59,7 +64,8 @@ OWASP_SSRF = "A10:2021 Security Misconfiguration"
 class _Canary:
     """The scanner-side loopback canary listener (pinned lifecycle).
 
-    ``start()`` binds 127.0.0.1:<OS free port> and returns the port;
+    ``start()`` binds 127.0.0.1:18099 (deterministic; OS free port only on
+    collision) and returns the port;
     ``wait()`` blocks until the first hit (recording method/path/UA) or the
     2.5 s timeout, then CLOSES the server and releases the port — on every
     code path (hit, timeout, exception). Loopback-only; never serves any
@@ -74,7 +80,13 @@ class _Canary:
         self.port: int | None = None
 
     def start(self) -> int:
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), _canary_handler(self))
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", CANARY_PORT), _canary_handler(self))
+        except OSError:
+            # Collision (e.g. a second scanner canary is live): fall back to an
+            # OS free port so detection still runs; the report port is then
+            # non-deterministic (documented edge case, loopback only).
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _canary_handler(self))
         self._srv = srv
         self.port = int(srv.server_address[1])
         self._thread = threading.Thread(
@@ -171,19 +183,21 @@ def _finding(candidate: dict, meta: dict, resp: dict, hit: dict,
     ref_txt = ("carried the canary token in the response (reflected)"
                if reflected else
                "did not reflect the token — the hit is the proof")
+    vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N"
+    score = derived_score(vector)  # A18 D1: official score of the vector (8.2)
     return {
         "category": "ssrf",
         "check_id": f"ssrf-{_ep(candidate)}-{_slug(candidate['param'])}",
         "title": f"Server-side request forgery on parameter '{candidate['param']}'",
-        "severity": "High",
-        "cvss_score": 7.5,
-        "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+        "severity": _sev_band(score).title(),
+        "cvss_score": score,
+        "cvss_vector": vector,
         "cwe": CWE_SSRF,
         "owasp": OWASP_SSRF,
         "description": (
             f"The parameter '{candidate['param']}' caused the server to "
             f"fetch an attacker-chosen URL: a scanner-side loopback canary "
-            f"(127.0.0.1 free port, path {CANARY_PATH}) recorded the "
+            f"(127.0.0.1:{CANARY_PORT}, path {CANARY_PATH}) recorded the "
             f"target's request ({hit.get('method', 'GET')} "
             f"{hit.get('path', CANARY_PATH)}) and the response "
             f"{ref_txt}. Detection only: the canary served one bounded "

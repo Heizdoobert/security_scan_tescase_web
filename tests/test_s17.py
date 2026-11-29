@@ -16,8 +16,9 @@ first, then controls) as plain ``<a href='/api/...'>`` links.
 Covers (contract Scope 4): jsonsqli vuln -> finding (CRITICAL 9.1, CWE-89,
 A03, compact JSON request + single marker line in evidence, no full
 response dump, no Cookie), jsonsqli control -> NO finding, jsonxss vuln ->
-finding (HIGH 7.5, CWE-79, marker-echo line), jsonxss control -> NO finding
-(zero marker occurrences), the pinned 4-probe sequence + 32-probe budget,
+finding (HIGH 8.2, CWE-79, marker-echo line), jsonxss control -> NO finding
+(zero marker occurrences), the pinned 4-probe sequence + 34-probe budget
+(A18 D2: 8 pairs x 4 probes + 2 rendering-probe requests),
 cross-family zero-FP BOTH directions (form/query injection family on the
 /api/* shapes -> zero sqli-*/xss-* on api-*; jsonapi on A13/A14 form
 shapes -> zero jsonsqli-*/jsonxss-*), the pinned severity table, safe
@@ -37,6 +38,7 @@ import subprocess
 import threading
 import urllib.parse
 import urllib.request
+from html import escape as _html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -98,6 +100,11 @@ class _A17Handler(BaseHTTPRequestHandler):
     #: server-side observation: (value, response-body) of every /api/comment
     #: probe (asserts the C2 HTML probe echo form, escaped or verbatim).
     comment_bodies: list = []
+    #: A18 D4(i): the per-process comment store — /api/comment stores the
+    #: RAW value (vulnerable consumer path); /api/safecomment stores
+    #: html.escape(v) (safe store); GET /api/comment/view renders the list
+    #: raw/unescaped into <div class="comment">{stored}</div>.
+    stored_comments: list = []
 
     def log_message(self, *a) -> None:  # quiet
         pass
@@ -138,6 +145,9 @@ class _A17Handler(BaseHTTPRequestHandler):
         if XSS_MARKER in v:
             self.marker_echo_counts["api/comment"] = \
                 self.marker_echo_counts.get("api/comment", 0) + 1
+        # A18 D4(i): store the RAW value (the vulnerable consumer path —
+        # GET /api/comment/view renders it unescaped).
+        self.stored_comments.append(v)
         out = v
         if self.XSS_MODE == "escaped":
             out = v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -156,7 +166,11 @@ class _A17Handler(BaseHTTPRequestHandler):
         self._send(200, json.dumps({"ok": False}, separators=(",", ":")))
 
     def _api_safecomment(self) -> None:
-        self._json_body()  # consume the body; NEVER reflected
+        d = self._json_body()  # consume the body; NEVER reflected
+        # A18 D4(i): store html.escape(v) in the same list (escaped ->
+        # inert when the view renders it).
+        v = str(d.get("body", d.get("user", "")))
+        self.stored_comments.append(_html_escape(v))
         self._send(200, json.dumps({"stored": None}, separators=(",", ":")))
 
     # ------------------------------------------------- A13 login form
@@ -187,6 +201,16 @@ class _A17Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path in ("/", "/index.html"):
             self._send(200, _home(), "text/html")
+        elif path == "/api/comment/view":
+            # A18 D4(i): the vulnerable consumer path — renders the stored
+            # comments RAW/UNESCAPED (empty list -> page with no divs).
+            divs = "".join(f'<div class="comment">{c}</div>'
+                           for c in self.stored_comments)
+            self._send(
+                200,
+                "<!doctype html><html><head><title>Comments</title>"
+                f"</head><body><h1>Comments</h1>{divs}</body></html>",
+                "text/html")
         elif path in ("/api/login", "/api/comment", "/api/safelogin",
                       "/api/safecomment"):
             # pinned: GET on the JSON endpoints -> 405 without 'error'
@@ -206,6 +230,10 @@ class _A17Handler(BaseHTTPRequestHandler):
             self._api_safelogin()
         elif path == "/api/safecomment":
             self._api_safecomment()
+        elif path == "/api/comment/view":
+            # A18 D4(i) pinned: POST on the view endpoint -> 405, body
+            # exactly 'method not allowed'.
+            self._send(405, "method not allowed", "text/plain")
         elif path == "/login.php":
             self._login()
         else:
@@ -352,7 +380,8 @@ def test_jsonsqli_vuln_finding_pinned_shape(target):
     # stateless: no session cookie anywhere in the evidence
     assert "Cookie" not in ev
     # the pinned budget on the 4-endpoint shape: 8 pairs x 4 probes
-    assert reqs == 32 and meta["candidates"] == 8
+    # + the 2 A18 D2 rendering-probe requests (34 site-wide total)
+    assert reqs == 34 and meta["candidates"] == 8
     assert meta["endpoints"] == 4 and meta["fields"] == 2
 
 
@@ -369,20 +398,25 @@ def test_jsonsqli_control_never_reported(target):
 
 
 def test_jsonxss_vuln_finding_pinned_shape(target):
-    """jsonxss vuln -> EXACTLY `jsonxss-api-comment-body`, HIGH 7.5,
-    CWE-79, A03; evidence carries the exact JSON request (marker value) +
-    the marker-echo line, no full response dump, no Cookie."""
+    """jsonxss vuln -> EXACTLY `jsonxss-api-comment-body`, HIGH 8.2 (A18
+    D1), CWE-79, A03; evidence carries the exact JSON request (marker
+    value) + the marker-echo line + the A18 D2 rendering-context lines
+    (demonstrated, not assumed), no full response dump, no Cookie."""
     site = _site(target, "jxss1")
     _reqs, findings, _note, _meta = jsonapi.run_jsonapi(site)
     f = next(x for x in findings if x["check_id"] == "jsonxss-api-comment-body")
     assert f["category"] == "jsonxss" and f["status"] == "found"
-    assert f["severity"] == "High" and f["cvss_score"] == 7.5
+    assert f["severity"] == "High" and f["cvss_score"] == 8.2
     assert f["cwe"] == "CWE-79" and "A03" in f["owasp"]
     ev = f["evidence"]
     assert ('REQUEST_BODY: {"body":"cvehunter_xss_probe_9f3a2c"}') in ev
     marker_lines = [l for l in ev.splitlines() if l.startswith("MARKER LINE:")]
     assert len(marker_lines) == 1
     assert XSS_MARKER in marker_lines[0]
+    # A18 D2 (D4(iii)): the rendering-context proof — the probe tag served
+    # verbatim-unescaped by the target's own consumer endpoint.
+    assert "RENDERING CONTEXT:" in ev
+    assert '<i id="cvehunter-xss-render-4b9d1f">' in ev
     # the marker appears VERBATIM in the response (the vuln echo)
     assert jsonapi.XSS_MARKER in ev
     assert "Cookie" not in ev
@@ -420,8 +454,8 @@ def test_probe_sequence_pinned_order_and_budget(target, monkeypatch):
     monkeypatch.setattr(jsonapi, "_post_json", spy)
     site = _site(target, "seq")
     reqs, _f, _n, _m = jsonapi.run_jsonapi(site)
-    assert reqs == jsonapi.MAX_PROBES == 32
-    assert len(calls) == 32
+    assert reqs == jsonapi.MAX_PROBES == 34
+    assert len(calls) == 33
     # pinned per-pair sequence
     seq = [c[1] for c in calls[:4]]
     assert seq == [BASELINE, QUOTE_PROBE, XSS_MARKER, XSS_HTML_PROBE], seq
@@ -483,7 +517,8 @@ def test_cross_family_jsonapi_zero_fp_on_form_shapes(target):
 # --------------------------------------------- Scope 1: severity table
 def test_severity_table_pinned(target):
     """The pinned severity table: jsonsqli CRITICAL 9.1 (CWE-89, A03) /
-    jsonxss HIGH 7.5 (CWE-79, A03) — with the control endpoints absent."""
+    jsonxss HIGH 8.2 (A18 D1; CWE-79, A03) — with the control endpoints
+    absent."""
     site = _site(target, "sev")
     _reqs, findings, _note, _meta = jsonapi.run_jsonapi(site)
     by_id = {f["check_id"]: f for f in findings}
@@ -493,7 +528,7 @@ def test_severity_table_pinned(target):
     assert by_id["jsonsqli-api-login-user"]["cwe"] == "CWE-89"
     assert "A03" in by_id["jsonsqli-api-login-user"]["owasp"]
     assert by_id["jsonxss-api-comment-body"]["severity"] == "High"
-    assert by_id["jsonxss-api-comment-body"]["cvss_score"] == 7.5
+    assert by_id["jsonxss-api-comment-body"]["cvss_score"] == 8.2
     assert by_id["jsonxss-api-comment-body"]["cwe"] == "CWE-79"
     assert "A03" in by_id["jsonxss-api-comment-body"]["owasp"]
 
@@ -666,7 +701,7 @@ def test_c2_unescaped_verbatim_line_rendered(home, monkeypatch):
         "category": "injection",
         "check_id": "xss-login.php-password",
         "title": "Reflected XSS on parameter 'password'",
-        "severity": "High", "cvss_score": 7.5,
+        "severity": "High", "cvss_score": 8.2,
         "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:L/A:N",
         "cwe": "CWE-79", "owasp": "A03:2021 Injection",
         "description": "The injected inert marker was reflected UN-ESCAPED.",
@@ -690,8 +725,9 @@ def test_c2_unescaped_verbatim_line_rendered(home, monkeypatch):
     md, html = _read_bounty(home, "a17c2", "xss-login.php-password")
     assert "ESCAPING CHECK: unescaped-verbatim" in md
     assert "ESCAPING CHECK: unescaped-verbatim" in html
-    # all A13-pinned XSS needles stay present
-    for n in ("CVSS 7.5", "UI:R", "CWE-79", XSS_MARKER, "single-quote probe"):
+    # all A13-pinned XSS needles stay present (A18 D1: the official score
+    # of the UI:R vector is 8.2)
+    for n in ("CVSS 8.2", "UI:R", "CWE-79", XSS_MARKER, "single-quote probe"):
         assert n in md, f"missing A13 needle: {n}"
     assert "```" not in html
 
@@ -706,7 +742,7 @@ def test_c2_escaped_line_downgrades_claim(home, monkeypatch):
         "category": "injection",
         "check_id": "xss-login.php-password",
         "title": "Reflected XSS on parameter 'password'",
-        "severity": "High", "cvss_score": 7.5,
+        "severity": "High", "cvss_score": 8.2,
         "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:L/A:N",
         "cwe": "CWE-79", "owasp": "A03:2021 Injection",
         "description": "The injected inert marker was reflected.",
@@ -834,7 +870,7 @@ def test_c3_ssrf_self_contained_replay_executes(home, monkeypatch):
             "check_id": "ssrf-fetch.php-url",
             "category": "ssrf",
             "title": "Server-side request forgery on parameter 'url'",
-            "severity": "High", "cvss_score": 7.5,
+            "severity": "High", "cvss_score": 8.2,
             "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
             "cwe": "CWE-918", "owasp": "A10:2021 Security Misconfiguration",
             "description": "The parameter caused the server to fetch an "

@@ -19,6 +19,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 from . import gate
+from .bounty import _sev_band, derived_score
 from .recon import _fetch, USER_AGENT, RECON_TIMEOUT
 
 #: sensitive paths probed for information disclosure (read-only GET)
@@ -143,10 +144,12 @@ def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
     has_refpol = _hdr(headers, "referrer-policy") is not None
 
     if scheme == "https" and not has_hsts:
+        vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"
+        score = derived_score(vector)  # A18 D1: official score of the vector (6.1)
         findings.append(_finding(
             check_id="missing-hsts", title="Missing Strict-Transport-Security (HSTS)",
-            severity="Medium", cvss_score=5.3,
-            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N",
+            severity=_sev_band(score).title(), cvss_score=score,
+            cvss_vector=vector,
             cwe="CWE-319", owasp=OWASP["misconfig"],
             description="The HTTPS response does not send the "
                         "Strict-Transport-Security header, so browsers are not "
@@ -159,11 +162,13 @@ def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
             references="https://owasp.org/www-project-secure-headers/#strict-transport-security",
         ))
     if not has_cto:
+        vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:L/A:N"
+        score = derived_score(vector)  # A18 D1: 4.3 (Medium band)
         findings.append(_finding(
             check_id="missing-x-content-type-options",
             title="Missing X-Content-Type-Options: nosniff",
-            severity="Low", cvss_score=3.1,
-            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:L/A:N",
+            severity=_sev_band(score).title(), cvss_score=score,
+            cvss_vector=vector,
             cwe="CWE-693", owasp=OWASP["misconfig"],
             description="X-Content-Type-Options is not set to 'nosniff', "
                         "allowing browsers to MIME-sniff responses away from "
@@ -176,10 +181,12 @@ def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
             references="https://owasp.org/www-project-secure-headers/",
         ))
     if not has_xfo and not has_frame_ancestors:
+        vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:L/A:N"
+        score = derived_score(vector)  # A18 D1: 4.3 (unchanged)
         findings.append(_finding(
             check_id="clickjacking", title="No clickjacking protection (X-Frame-Options / CSP frame-ancestors)",
-            severity="Medium", cvss_score=4.3,
-            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:L/A:N",
+            severity=_sev_band(score).title(), cvss_score=score,
+            cvss_vector=vector,
             cwe="CWE-1021", owasp=OWASP["misconfig"],
             description="Neither X-Frame-Options nor a Content-Security-Policy "
                         "'frame-ancestors' directive is present, so the page "
@@ -191,10 +198,12 @@ def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
             references="https://owasp.org/www-community/attacks/Clickjacking",
         ))
     if not has_csp:
+        vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:L/A:N"
+        score = derived_score(vector)  # A18 D1: 4.3 (unchanged)
         findings.append(_finding(
             check_id="missing-csp", title="Missing Content-Security-Policy",
-            severity="Medium", cvss_score=4.3,
-            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:L/A:N",
+            severity=_sev_band(score).title(), cvss_score=score,
+            cvss_vector=vector,
             cwe="CWE-79", owasp=OWASP["misconfig"],
             description="No Content-Security-Policy header is sent. CSP is the "
                         "primary defence-in-depth control against XSS and "
@@ -208,10 +217,12 @@ def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
             references="https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Security-Policy",
         ))
     if not has_refpol:
+        vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"
+        score = derived_score(vector)  # A18 D1: 5.3 (Medium band)
         findings.append(_finding(
             check_id="missing-referrer-policy", title="Missing Referrer-Policy",
-            severity="Low", cvss_score=2.3,
-            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+            severity=_sev_band(score).title(), cvss_score=score,
+            cvss_vector=vector,
             cwe="CWE-200", owasp=OWASP["misconfig"],
             description="No Referrer-Policy is set, so the full URL (which "
                         "may carry tokens or identifiers) is sent as "
@@ -231,11 +242,13 @@ def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
             continue  # dedupe repeated Set-Cookie for the same name
         seen_cookies.add(cname)
         if "httponly" not in c:
+            vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:N/A:N"
+            score = derived_score(vector)  # A18 D1: official score (6.5)
             findings.append(_finding(
                 check_id=f"cookie-no-httponly-{cname}",
                 title=f"Cookie '{cname}' missing HttpOnly",
-                severity="Medium", cvss_score=5.4,
-                cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:N/A:N",
+                severity=_sev_band(score).title(), cvss_score=score,
+                cvss_vector=vector,
                 cwe="CWE-1004", owasp=OWASP["misconfig"],
                 description=f"Cookie '{cname}' is not flagged HttpOnly, so it "
                             "is readable by client-side JavaScript.",
@@ -245,11 +258,14 @@ def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
                 references="https://owasp.org/www-project-secure-headers/",
             ))
         if scheme == "https" and "secure" not in c:
+            # A18 D1: vector adjusted to intent (C:L) — official 5.3.
+            vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"
+            score = derived_score(vector)
             findings.append(_finding(
                 check_id=f"cookie-no-secure-{cname}",
                 title=f"Cookie '{cname}' missing Secure",
-                severity="Medium", cvss_score=5.3,
-                cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                severity=_sev_band(score).title(), cvss_score=score,
+                cvss_vector=vector,
                 cwe="CWE-614", owasp=OWASP["misconfig"],
                 description=f"Cookie '{cname}' is not flagged Secure, so it "
                             "may be transmitted over unencrypted HTTP.",
@@ -260,11 +276,13 @@ def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
                 references="https://owasp.org/www-project-secure-headers/",
             ))
         if "samesite" not in c:
+            vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:L/A:N"
+            score = derived_score(vector)  # A18 D1: 4.3 (Medium band)
             findings.append(_finding(
                 check_id=f"cookie-no-samesite-{cname}",
                 title=f"Cookie '{cname}' missing SameSite",
-                severity="Low", cvss_score=3.1,
-                cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:N/I:L/A:N",
+                severity=_sev_band(score).title(), cvss_score=score,
+                cvss_vector=vector,
                 cwe="CWE-1275", owasp=OWASP["misconfig"],
                 description=f"Cookie '{cname}' does not declare a SameSite "
                             "attribute, weakening CSRF protections.",
@@ -286,13 +304,17 @@ def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
             sev, desc = "Medium", \
                 "CORS allows a broad/reflective origin " \
                 f"(Access-Control-Allow-Origin: {acao})."
+        # A18 D1: the vector is authoritative — the score and band derive
+        # from it (High branch 7.5 unchanged; Medium branch 5.3 -> 4.3).
+        vector = ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+                  if sev == "High" else
+                  "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:N/A:N")
+        score = derived_score(vector)
         findings.append(_finding(
             check_id="cors-misconfig", title="CORS misconfiguration",
-            severity=sev,
-            cvss_score=7.5 if sev == "High" else 5.3,
-            cvss_vector=("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
-                         if sev == "High" else
-                         "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:N/A:N"),
+            severity=_sev_band(score).title(),
+            cvss_score=score,
+            cvss_vector=vector,
             cwe="CWE-942", owasp=OWASP["access"],
             description=desc,
             impact="Cross-origin read of sensitive API responses (and, when "
@@ -308,11 +330,12 @@ def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
     server = _hdr(headers, "server")
     powered = _hdr(headers, "x-powered-by")
     if server or powered:
+        # A18 D1: Informational row — no fabricated CVSS (severity Info,
+        # score None, vector "").
         findings.append(_finding(
             check_id="server-header-disclosure",
             title="Server software / version disclosure",
-            severity="Info", cvss_score=0.0,
-            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+            severity="Info", cvss_score=None, cvss_vector="",
             cwe="CWE-200", owasp=OWASP["misconfig"],
             description="The response reveals server technology and/or "
                         f"version (Server: {server or '(absent)'}; "
@@ -335,11 +358,13 @@ def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
         if pr.get("kind") == "http" and pr.get("status") == 200 and pr.get("body"):
             sensitive_found += 1
             snippet = (pr.get("body", b"")[:120]).decode("utf-8", "replace")
+            vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+            score = derived_score(vector)  # A18 D1: official score (7.5)
             findings.append(_finding(
                 check_id=f"sensitive-file-{path.strip('/').replace('/', '-')}",
                 title=f"Sensitive file exposed: {path}",
-                severity="High", cvss_score=8.2,
-                cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                severity=_sev_band(score).title(), cvss_score=score,
+                cvss_vector=vector,
                 cwe="CWE-538", owasp=OWASP["access"],
                 description=f"The path '{path}' returned HTTP 200 with "
                             "content, exposing sensitive repository / "
@@ -361,10 +386,13 @@ def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
         ebody = (er.get("body", b"") or b"").decode("utf-8", "replace").lower()
         hit = next((m for m in _ERROR_LEAK_MARKERS if m in ebody), None)
         if hit:
+            # A18 D1: vector adjusted to intent (C:L) — official 5.3.
+            vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"
+            score = derived_score(vector)
             findings.append(_finding(
                 check_id="error-stack-leak", title="Verbose error page leaks stack trace / framework",
-                severity="Medium", cvss_score=5.3,
-                cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                severity=_sev_band(score).title(), cvss_score=score,
+                cvss_vector=vector,
                 cwe="CWE-209", owasp=OWASP["design"],
                 description="An error response returned a verbose page "
                             f"containing internal details (matched "
@@ -397,12 +425,17 @@ def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
                         now = datetime.now(timezone.utc)
                         days = (exp - now).days
                         if days < 14:
+                            # A18 D1: vector adjusted to intent (C:L) —
+                            # official 5.3 (Medium).
+                            vector = ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/"
+                                      "C:L/I:N/A:N")
+                            score = derived_score(vector)
                             findings.append(_finding(
                                 check_id="tls-cert-expiring",
                                 title="TLS certificate expires soon",
-                                severity="Medium" if days < 14 else "Info",
-                                cvss_score=5.3 if days < 14 else 0.0,
-                                cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                                severity=_sev_band(score).title(),
+                                cvss_score=score,
+                                cvss_vector=vector,
                                 cwe="CWE-295", owasp=OWASP["crypto"],
                                 description=f"TLS certificate expires in "
                                             f"{days} day(s) "
@@ -419,20 +452,35 @@ def run_checks(site: dict, session=None) -> tuple[int, list[dict], str]:
         except (ssl.SSLError, socket.timeout, OSError, ValueError) as e:
             tls_note = f"tls error: {type(e).__name__}"
     else:
-        findings.append(_finding(
-            check_id="no-tls", title="Site served over plain HTTP (no TLS)",
-            severity="Low" if "127.0.0.1" not in url and "localhost" not in url else "Info",
-            cvss_score=4.3 if "127.0.0.1" not in url and "localhost" not in url else 0.0,
-            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
-            cwe="CWE-319", owasp=OWASP["crypto"],
-            description="The target is served over unencrypted HTTP. "
-                        "(Informational for localhost/lab targets.)",
-            impact="Credentials and data in transit are exposed on a real "
-                   "network.",
-            evidence="url scheme: http",
-            remediation="Terminate TLS at the edge and redirect HTTP -> HTTPS.",
-            references="https://owasp.org/www-project-secure-headers/",
-        ))
+        # A18 D1: localhost/lab targets are Informational (no fabricated
+        # CVSS); non-localhost plain HTTP is Medium 5.3 (vector adjusted
+        # to intent).
+        local = ("127.0.0.1" in url) or ("localhost" in url)
+        if local:
+            findings.append(_finding(
+                check_id="no-tls", title="Site served over plain HTTP (no TLS)",
+                severity="Info", cvss_score=None, cvss_vector="",
+            ))
+        else:
+            vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"
+            score = derived_score(vector)
+            findings.append(_finding(
+                check_id="no-tls", title="Site served over plain HTTP (no TLS)",
+                severity=_sev_band(score).title(), cvss_score=score,
+                cvss_vector=vector,
+            ))
+        # (shared row context, kept for the pinned description/impact)
+        findings[-1].update({
+            "cwe": "CWE-319", "owasp": OWASP["crypto"],
+            "description": "The target is served over unencrypted HTTP. "
+                           "(Informational for localhost/lab targets.)",
+            "impact": "Credentials and data in transit are exposed on a "
+                      "real network.",
+            "evidence": "url scheme: http",
+            "remediation": "Terminate TLS at the edge and redirect "
+                           "HTTP -> HTTPS.",
+            "references": "https://owasp.org/www-project-secure-headers/",
+        })
 
     note = tls_note or "ok"
     return requests, findings, note

@@ -32,6 +32,7 @@ import re
 import time
 
 from . import gate
+from .bounty import _sev_band, derived_score
 from .recon import _fetch, USER_AGENT, RECON_TIMEOUT
 
 MAX_PROBES = 24          # hard cap on injection probe requests per site
@@ -316,7 +317,13 @@ def _poc_evidence(meta: dict, resp: dict, value: str, note: str) -> str:
     if meta["body"]:
         lines.append(f"REQUEST_BODY: {meta['body']}")
     lines.append("---")
-    lines.append(f"RESPONSE: HTTP/1.1 {resp.get('status') or '?'} ({len(body)} bytes)")
+    if resp.get("status") is not None:
+        lines.append(
+            f"RESPONSE: HTTP/1.1 {resp.get('status')} ({len(body)} bytes)")
+    else:
+        # A18 D3 (H1): a transport failure carries no response — say so
+        # explicitly, never a bare '?' status.
+        lines.append("RESPONSE: (no response captured)")
     lines.append("RESPONSE_BODY (first 1200 bytes):")
     lines.append(shown)
     lines.append("---")
@@ -358,11 +365,13 @@ def _detect_sql_i(candidate: dict, requests: list[int],
     hit = next((m for m in SQLI_MARKERS if m in q_body and m not in base_body), None)
     if hit or (q_status in (500,) and "error" in q_body):
         sig = hit if hit else "HTTP 500 error"
+        vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+        score = derived_score(vector)  # A18 D1: official score of the vector (9.8)
         return _finding(
             check_id=f"sqli-{_ep(candidate)}-{_slug(candidate['param'])}",
             title=f"SQL injection detected on parameter '{candidate['param']}'",
-            severity="Critical", cvss_score=9.8,
-            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+            severity=_sev_band(score).title(), cvss_score=score,
+            cvss_vector=vector,
             cwe="CWE-89", owasp=OWASP_INJECTION,
             description=f"Submitting a quote token to '{candidate['param']}' "
                         f"produced a database error signature "
@@ -409,11 +418,13 @@ def _detect_xss(candidate: dict, sess=None) -> tuple[dict | None, int]:
         return None, 1
     body = _decode(r.get("body", b""))
     if XSS_MARKER in body:
+        vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:L/A:N"
+        score = derived_score(vector)  # A18 D1: official score of the vector (8.2)
         return _finding(
             check_id=f"xss-{_ep(candidate)}-{_slug(candidate['param'])}",
             title=f"Reflected XSS on parameter '{candidate['param']}'",
-            severity="High", cvss_score=7.5,
-            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:L/A:N",
+            severity=_sev_band(score).title(), cvss_score=score,
+            cvss_vector=vector,
             cwe="CWE-79", owasp=OWASP_INJECTION,
             description=f"The injected inert marker was reflected "
                         f"UN-ESCAPED into the response for "

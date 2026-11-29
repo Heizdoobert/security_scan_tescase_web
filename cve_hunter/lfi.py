@@ -19,7 +19,8 @@ CWE-22, OWASP A03. Detection-only, non-destructive, bounded:
   the full /etc/passwd; the evidence helper emits the matched line);
 - **bounds** — ≤6 probes per (endpoint, param), 128 KiB body cap,
   GET-only, never follows redirects;
-- **severity** — CRITICAL 9.1 (PRIMARY) / HIGH 7.5 (SECONDARY only).
+- **severity** — derived from the vector (A18 D1): HIGH 8.2 (PRIMARY) /
+  HIGH 7.5 (SECONDARY only).
 
 The check_id reuses ``injection._ep`` + ``injection._slug`` (byte-identical
 implementation, contracts/s16.md Scope 1): ``/view.php`` -> ``lfi-view.php-<param>``.
@@ -31,6 +32,7 @@ import re
 
 from . import gate
 from . import paramscan
+from .bounty import _sev_band, derived_score
 from .injection import _decode, _ep, _request, _slug
 
 #: PINNED param list (Scope 1) — exact case-insensitive name match.
@@ -107,10 +109,11 @@ def _finding(candidate: dict, verdict: str, meta: dict, resp: dict,
     body = _decode(resp.get("body", b""))
     marker = marker_line(body, verdict)
     if primary:
-        sev, score, vector = (
-            "Critical", 9.1,
-            "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
-        )
+        vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N"
+        # A18 D1: the official score of the vector is 8.2 -> HIGH band
+        # (band flip from the old Critical 9.1).
+        score = derived_score(vector)
+        sev = _sev_band(score).title()
         detection = (
             "primary: 2xx response body matches the pinned passwd marker "
             "root:[^:\\n]*:0:0: — the file-resolution parameter was joined "
@@ -121,10 +124,10 @@ def _finding(candidate: dict, verdict: str, meta: dict, resp: dict,
             "marker (primary)"
         )
     else:
-        sev, score, vector = (
-            "High", 7.5,
-            "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
-        )
+        vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+        # A18 D1: 7.5 = official score of the vector (unchanged).
+        score = derived_score(vector)
+        sev = _sev_band(score).title()
         detection = (
             "secondary: 4xx/5xx error body contains 'No such file or "
             "directory' and the payload basename 'passwd' — path-in-error: "
@@ -138,8 +141,9 @@ def _finding(candidate: dict, verdict: str, meta: dict, resp: dict,
         f"param={candidate['param']}; payload={payload}; verdict={verdict.upper()}",
         f"REQUEST: {meta.get('method', 'GET')} {meta.get('url', '')}",
         "---",
-        f"RESPONSE: HTTP/1.1 {status if status is not None else '?'} "
-        f"({len(resp.get('body') or b'')} bytes)",
+        (f"RESPONSE: HTTP/1.1 {status} ({len(resp.get('body') or b'')} bytes)"
+         if status is not None
+         else "RESPONSE: (no response captured)"),  # A18 D3 (H1)
         f"MARKER: {marker}",
         f"DETECTION: {detection}",
     ])

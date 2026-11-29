@@ -32,6 +32,7 @@ import hashlib
 import re
 import urllib.parse
 
+from .bounty import _sev_band, derived_score
 from .session import TOKEN_FIELDS, find_token_value
 
 MAX_REFS = 20              # pinned hard stop: at most 20 object refs probed
@@ -87,9 +88,12 @@ def signature(body: str, tokens: list[str]) -> str:
 
 
 def severity_for(endpoint: str) -> str:
-    """The pinned severity heuristic (Scope 4), deterministic."""
+    """The pinned severity heuristic (Scope 4), deterministic.
+
+    A18 D1: the non-critical band follows the official 4.3 base
+    (MEDIUM) — the old 'High' label was a pre-D1 hand-written band."""
     low = str(endpoint or "").lower()
-    return "Critical" if any(k in low for k in CRITICAL_KEYWORDS) else "High"
+    return "Critical" if any(k in low for k in CRITICAL_KEYWORDS) else "Medium"
 
 
 # --------------------------------------------------------------- discovery
@@ -189,6 +193,18 @@ def _finding(endpoint: str, ref: int, a_name: str, b_name: str,
     """The ONE finding for a vulnerable endpoint (Scope 4 shape)."""
     sev = severity_for(endpoint)
     critical = sev == "Critical"
+    if critical:
+        # A18 D1 carve-out: the BUSINESS-RATING label "Critical" stays over
+        # the official 8.1 base (the A17 C4 "Severity rationale:" line
+        # explains the label-vs-base relationship).
+        vector = "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N"
+        score = derived_score(vector)  # 8.1 (unchanged)
+    else:
+        # A18 D1: vector adjusted to intent (C:H/I:N/A:N -> C:L/I:N/A:N);
+        # official 4.3 -> MEDIUM band (was High 5.9).
+        vector = "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N"
+        score = derived_score(vector)
+        sev = _sev_band(score).title()
 
     def _block(letter: str, name: str, meta: dict, resp: dict,
                note: str) -> str:
@@ -199,9 +215,11 @@ def _finding(endpoint: str, ref: int, a_name: str, b_name: str,
             if h in (meta.get("headers") or {}):
                 lines.append(f"REQUEST_HEADER: {h}: {meta['headers'][h]}")
         lines.append("---")
-        lines.append(
-            f"RESPONSE: HTTP/1.1 {resp.get('status') or '?'} ({len(body)} bytes)"
-        )
+        if resp.get("status") is not None:  # A18 D3 (H1)
+            lines.append(
+                f"RESPONSE: HTTP/1.1 {resp.get('status')} ({len(body)} bytes)")
+        else:
+            lines.append("RESPONSE: (no response captured)")
         lines.append("RESPONSE_BODY (first 1200 bytes):")
         lines.append(body[:1200].decode("utf-8", "replace"))
         lines.append("---")
@@ -228,11 +246,8 @@ def _finding(endpoint: str, ref: int, a_name: str, b_name: str,
         "check_id": f"idor-{endpoint}",
         "title": f"Broken object level authorization on /{endpoint}/<id> (IDOR)",
         "severity": sev,
-        "cvss_score": 8.1 if critical else 5.9,
-        "cvss_vector": (
-            "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N" if critical
-            else "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"
-        ),
+        "cvss_score": score,
+        "cvss_vector": vector,
         "cwe": CWE_IDOR,
         "owasp": OWASP_IDOR,
         "description": (

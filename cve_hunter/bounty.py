@@ -81,12 +81,15 @@ def _parse_poc(evidence: str) -> dict:
     # A17 Scope 3 (jsonsqli / jsonxss): the finding's evidence carries the
     # single captured marker line instead of a full response dump — surface
     # it as the (only) response line and as the detection signature.
+    # A18 D3 (H3): the lfi/oredir/idor 'MARKER:' line is the same single
+    # captured marker line — the same fallback applies (and the H3 pointer
+    # logic below decides whether it is re-rendered or pointed to).
     if not out["resp_body"]:
-        m = re.search(r"^MARKER LINE: (.*)$", ev, re.M)
+        m = re.search(r"^(?:MARKER LINE|MARKER): (.*)$", ev, re.M)
         if m:
             out["resp_body"] = m.group(1)
     if not out["detection"]:
-        m = re.search(r"^MARKER LINE: (.*)$", ev, re.M)
+        m = re.search(r"^(?:MARKER LINE|MARKER): (.*)$", ev, re.M)
         if m:
             out["detection"] = m.group(1)
     # A17 C2 (Phase 4): the conditional ESCAPING CHECK line appended to the
@@ -120,6 +123,45 @@ def _parse_sessions(evidence: str) -> list[dict]:
             _parse_poc(chunk),
             profile=(m.group("name") or m.group("who")).strip()))
     return out
+
+
+#: A18 D3 (H3, non-duplicative): the EXACT pinned pointer line rendered in
+#: 3.4 when the captured body is the single marker line already shown
+#: verbatim in the 3.5 evidence block (the A16 frozen pins require the
+#: marker to appear exactly once in the .md).
+_H3_POINTER_LINE = (
+    "BODY: single matched marker line — rendered verbatim in 3.5 "
+    "'Class evidence (captured verbatim)' (full body not retained — "
+    "bounded probe)")
+
+#: A18 D3 (H3): the categories whose evidence is rendered VERBATIM in a
+#: 3.5 block — the pointer applies only where that rendered block exists.
+_A16_EVIDENCE_CATEGORIES = ("lfi", "ssrf", "oredir", "jsonsqli", "jsonxss")
+
+
+def _resp_body_slot(f: dict, poc: dict) -> str:
+    """A18 D3 (H3, non-duplicative): the 3.4 body slot.
+
+    When resp_body is non-empty AND its line already appears verbatim in
+    the finding's rendered evidence block (section 3.5 — A16 categories
+    only) -> the pinned pointer line (never re-render the marker line);
+    otherwise resp_body (<=1200 chars), or the '(no body captured)'
+    fallback when empty (A7's grep applies only in the marker-present
+    case)."""
+    body = poc.get("resp_body") or ""
+    if (f.get("category") or "") in _A16_EVIDENCE_CATEGORIES \
+            and body and body in (f.get("evidence") or ""):
+        return _H3_POINTER_LINE
+    return body[:1200] or "(no body captured)"
+
+
+def _status_line(poc: dict) -> str:
+    """A18 D3 (H1): the 3.4 status line — the captured status, or the
+    explicit no-response sentence; NEVER a bare '?' status."""
+    st = str(poc.get("status") or "").strip()
+    if st:
+        return f"HTTP/1.1 {st}"
+    return "RESPONSE: (no response captured)"
 
 
 def _param_and_value(poc: dict) -> tuple[str, str]:
@@ -311,8 +353,8 @@ _A16_CLASSES = {
         "server-side request forgery",
         "CWE-918",
         "Detection relied on a scanner-side loopback canary listener "
-        "(a scanner-generated non-secret token on a 127.0.0.1 free port): "
-        "the finding stands on the canary hit alone. The listener closed "
+        "(a scanner-generated non-secret token on a fixed 127.0.0.1 canary "
+        "port): the finding stands on the canary hit alone. The listener closed "
         "after one hit or a 2.5 s timeout and its port was released; no "
         "external host was contacted.",
     ),
@@ -827,6 +869,20 @@ def _sev_band(score: float) -> str:
     return "N/A"
 
 
+def derived_score(vector: str) -> float | None:
+    """A18 D1 (derivation rule): the official CVSS 3.1 base score of
+    ``vector`` — the single source of truth for every finding row's
+    ``cvss_score`` — or ``None`` for Informational rows (no vector, no
+    fabricated CVSS). Delegates to the certified ``_cvss31_score``; no
+    hand-written score literal may coexist with a vector it does not
+    derive from."""
+    v = str(vector or "").strip()
+    if not v:
+        return None
+    score = _cvss31_score(v)
+    return score if score > 0.0 else None
+
+
 #: A17 C1 (Phase 4): the PR:L technical-base line is ALWAYS derived by
 #: recomputing the PR:L variant of the stored vector through
 #: ``_cvss31_score`` (spec §7.1 — verified against the official CVSS
@@ -1075,6 +1131,12 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
                 "then PORT=$(cat ...), then the curl to the endpoint with "
                 "the canary URL):",
                 "",
+                # A18 D3 (H2): the pinned canary-wording sentence — the
+                # detection canary (2.5 s) and the replay canary (15 s)
+                # are distinct; the report never conflates their lifetimes.
+                "Note: the detection canary lived 2.5 s (1 hit); the "
+                "self-contained replay canary below lives 15 s (1 hit).",
+                "",
                 "```bash",
                 *sr["replay"].splitlines(),
                 "```",
@@ -1120,8 +1182,12 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
                 f"#### {s.get('profile') or 'member ' + str(i)}",
                 "",
                 "```http",
-                f"HTTP/1.1 {s.get('status') or '?'}\n",
-                (s.get("resp_body") or "(no body captured)")[:1200],
+                # A18 D3 (H1): real captured status, or the explicit
+                # no-response sentence — never a bare '?'.
+                _status_line(s) + "\n",
+                # A18 D3 (H3, non-duplicative): pinned pointer when the
+                # body is already rendered verbatim in the 3.5 block.
+                _resp_body_slot(f, s),
                 "```",
             ]
         lines += a16_section + ["", "## 4. Remediation", ""]
@@ -1141,8 +1207,12 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
                   "```", "", "### 3.4 Server response (truncated, verbatim)",
                   "",
                   "```http",
-                  f"HTTP/1.1 {poc.get('status') or '?'}\n",
-                  (poc.get("resp_body") or "(no body captured)")[:1200],
+                  # A18 D3 (H1): real captured status, or the explicit
+                  # no-response sentence — never a bare '?'.
+                  _status_line(poc) + "\n",
+                  # A18 D3 (H3, non-duplicative): pinned pointer when the
+                  # body is already rendered verbatim in the 3.5 block.
+                  _resp_body_slot(f, poc),
                   "```"]
         if poc.get("escaping"):
             # A17 C2 (Phase 4): the stored ESCAPING CHECK line, rendered
@@ -1221,8 +1291,8 @@ def _poc_section_html(f: dict, sessions: list[dict]) -> str:
             "<h3>3.3 Replayable curl</h3>\n"
             "<pre>" + _e(_curl(poc)) + "</pre>\n"
             "<h3>3.4 Server response (truncated)</h3>\n"
-            "<pre>" + _e(f"HTTP/1.1 {poc.get('status') or '?'}\n")
-            + _e((poc.get("resp_body") or "(no body captured)")[:1200])
+            "<pre>" + _e(_status_line(poc) + "\n")
+            + _e(_resp_body_slot(f, poc))
             + "</pre>"
             # A17 C2 (Phase 4): the stored ESCAPING CHECK line (additive).
             + (f"<p>ESCAPING CHECK: {_e(poc['escaping'])}</p>"
@@ -1252,8 +1322,8 @@ def _poc_section_html(f: dict, sessions: list[dict]) -> str:
     h += "<h3>3.4 Server responses (truncated)</h3>"
     for i, s in enumerate(sessions, 1):
         h += (f"<h4>{_e(s.get('profile') or 'member ' + str(i))}</h4><pre>"
-              + _e(f"HTTP/1.1 {s.get('status') or '?'}\n")
-              + _e((s.get("resp_body") or "(no body captured)")[:1200])
+              + _e(_status_line(s) + "\n")
+              + _e(_resp_body_slot(f, s))
               + "</pre>")
     return h
 
@@ -1332,6 +1402,9 @@ def _html(site: dict, day: str, generated: str, f: dict) -> str:
                 "the block below EXACTLY AS PRINTED (bounded wait until "
                 "the port file is non-empty, then PORT=$(cat ...), then "
                 "the curl to the endpoint with the canary URL).</p>"
+                # A18 D3 (H2): the pinned canary-wording sentence.
+                "<p>Note: the detection canary lived 2.5 s (1 hit); the "
+                "self-contained replay canary below lives 15 s (1 hit).</p>"
                 "<pre>" + _e(sr["replay"]) + "</pre>"
                 "<p>Expected canary hit line:</p>"
                 "<pre>" + _e(sr["expected"]) + "</pre>"

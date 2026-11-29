@@ -323,7 +323,7 @@ def target_relative(home):
 
 # ------------------------------------------------------------------ Scope 1
 def test_lfi_vuln_primary_critical_evidence_bounded(target):
-    """LFI vuln -> ONE Critical 9.1 finding `lfi-view.php-page` (CWE-22,
+    """LFI vuln -> ONE High 8.2 finding `lfi-view.php-page` (A18 D1; CWE-22,
     A03); evidence carries the SINGLE matched marker line — the full passwd
     file (daemon:/nobody: lines) is NOT in the evidence."""
     site = _site(target, "lfi1")
@@ -332,7 +332,7 @@ def test_lfi_vuln_primary_critical_evidence_bounded(target):
     assert requests <= 12      # <=6 probes per pair, PRIMARY stops early
     assert [f["check_id"] for f in findings] == ["lfi-view.php-page"]
     f = findings[0]
-    assert f["severity"] == "Critical" and f["cvss_score"] == 9.1
+    assert f["severity"] == "High" and f["cvss_score"] == 8.2
     assert f["cwe"] == "CWE-22" and "A03" in f["owasp"]
     assert f["category"] == "lfi" and f["status"] == "found"
     ev = f["evidence"]
@@ -378,7 +378,8 @@ def test_lfi_safe_permission_zero_requests(home, target):
 
 # ------------------------------------------------------------------ Scope 2
 def test_ssrf_vuln_canary_finding_and_port_released(target, monkeypatch):
-    """SSRF vuln -> `ssrf-fetch.php-url` High 7.5 (CWE-918, A10) standing on
+    """SSRF vuln -> `ssrf-fetch.php-url` High 8.2 (A18 D1; CWE-918, A10)
+    standing on
     the canary hit: observed method/path/UA + token + reflected=yes; NO
     finding on the SSRF control (`ssrf-fetch_safe*`) or on the redirect
     endpoints; every canary port is RELEASED after the probe (asserted by a
@@ -399,7 +400,7 @@ def test_ssrf_vuln_canary_finding_and_port_released(target, monkeypatch):
     assert requests <= ssrf_mod.MAX_PROBES == 8
     assert [f["check_id"] for f in findings] == ["ssrf-fetch.php-url"]
     f = findings[0]
-    assert f["severity"] == "High" and f["cvss_score"] == 7.5
+    assert f["severity"] == "High" and f["cvss_score"] == 8.2
     assert f["cwe"] == "CWE-918" and "A10" in f["owasp"]
     ev = f["evidence"]
     assert CANARY_TOKEN in ev
@@ -527,7 +528,7 @@ def test_oredir_control_never_reported(target):
 # --------------------------------------------------------------- Scope 1-3
 def test_severity_table_pinned(target):
     """The pinned severity table across the three families on ONE site:
-    LFI CRITICAL 9.1 / SSRF HIGH 7.5 / OR MEDIUM 6.1, with the pinned
+    LFI HIGH 8.2 / SSRF HIGH 8.2 / OR MEDIUM 6.1 (A18 D1), with the pinned
     CWE/OWASP triples."""
     site = _site(target, "sev")
     _r1, f1, _n1, _c1 = lfi_mod.run_lfi(site)
@@ -535,11 +536,11 @@ def test_severity_table_pinned(target):
     _r3, f3, _n3, _c3 = oredir_mod.run_oredirect(site)
     table = {f["check_id"]: f for fam in (f1, f2, f3) for f in fam}
     assert len(table) == 3
-    assert table["lfi-view.php-page"]["severity"] == "Critical"
-    assert table["lfi-view.php-page"]["cvss_score"] == 9.1
+    assert table["lfi-view.php-page"]["severity"] == "High"
+    assert table["lfi-view.php-page"]["cvss_score"] == 8.2
     assert table["lfi-view.php-page"]["cwe"] == "CWE-22"
     assert table["ssrf-fetch.php-url"]["severity"] == "High"
-    assert table["ssrf-fetch.php-url"]["cvss_score"] == 7.5
+    assert table["ssrf-fetch.php-url"]["cvss_score"] == 8.2
     assert table["ssrf-fetch.php-url"]["cwe"] == "CWE-918"
     assert table["oredir-redirect.php-url"]["severity"] == "Medium"
     assert table["oredir-redirect.php-url"]["cvss_score"] == 6.1
@@ -598,7 +599,7 @@ def test_assess_e2e_findings_and_audit_rows(home, target, capsys):
     assert "lfi-view.php-page" in by_id
     assert "ssrf-fetch.php-url" in by_id
     assert "oredir-redirect.php-url" in by_id
-    assert by_id["lfi-view.php-page"]["severity"] == "Critical"
+    assert by_id["lfi-view.php-page"]["severity"] == "High"
     assert by_id["ssrf-fetch.php-url"]["severity"] == "High"
     assert by_id["oredir-redirect.php-url"]["severity"] == "Medium"
     # mixed-app coexistence (A4): the injection findings are still stored

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from . import gate
 from . import paramscan
+from .bounty import _sev_band, derived_score
 from .injection import _decode, _ep, _request, _slug
 
 #: PINNED param list (Scope 3) — exact case-insensitive name match.
@@ -75,6 +76,9 @@ def _probe(candidate: dict, value: str) -> tuple[dict, dict]:
 def _finding(candidate: dict, meta: dict, resp: dict, value: str,
              location: str) -> dict:
     status = resp.get("status")
+    vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"
+    # A18 D1: 6.1 = the official score of the vector (unchanged).
+    score = derived_score(vector)
     detection = (
         "first-hop 3xx response whose Location header is the pinned "
         "external origin verbatim — the redirect target is unvalidated "
@@ -84,8 +88,9 @@ def _finding(candidate: dict, meta: dict, resp: dict, value: str,
         f"param={candidate['param']}; probe={value}",
         f"REQUEST: {meta.get('method', 'GET')} {meta.get('url', '')}",
         "---",
-        f"RESPONSE: HTTP/1.1 {status if status is not None else '?'} "
-        f"({len(resp.get('body') or b'')} bytes)",
+        (f"RESPONSE: HTTP/1.1 {status} ({len(resp.get('body') or b'')} bytes)"
+         if status is not None
+         else "RESPONSE: (no response captured)"),  # A18 D3 (H1)
         f"Location: {location}",
         f"DETECTION: {detection}",
     ])
@@ -93,9 +98,9 @@ def _finding(candidate: dict, meta: dict, resp: dict, value: str,
         "category": "oredir",
         "check_id": f"oredir-{_ep(candidate)}-{_slug(candidate['param'])}",
         "title": f"Open redirect on parameter '{candidate['param']}'",
-        "severity": "Medium",
-        "cvss_score": 6.1,
-        "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N",
+        "severity": _sev_band(score).title(),
+        "cvss_score": score,
+        "cvss_vector": vector,
         "cwe": CWE_OREDIR,
         "owasp": OWASP_OREDIR,
         "description": (

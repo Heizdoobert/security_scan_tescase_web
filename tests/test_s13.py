@@ -163,7 +163,7 @@ def test_run_bounty_check_id_filter(home, capsys):
     low = _finding(
         check_id="xss-login-password",
         title="Reflected XSS on parameter 'password'",
-        severity="High", cvss_score=7.5, cwe="CWE-79",
+        severity="High", cvss_score=8.2, cwe="CWE-79",
         cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:L/A:N")
     conn = db.connect()
     try:

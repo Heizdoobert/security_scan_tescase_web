@@ -19,8 +19,23 @@ fields on discovered JSON endpoints. The A17 pinned shape, enforced in code:
   (``cvehunter_xss_probe_9f3a2c``), XSS HTML probe (the C2 value
   ``cvehunter_xss_html_7c2d4e<b>x</b>``); pairs probed in endpoint discovery
   order x field order. This family carries its OWN per-site budget constant
-  ``MAX_PROBES`` (32 = 8 pairs x 4 probes); ``injection.MAX_PROBES`` (24)
-  stays untouched.
+  ``MAX_PROBES`` (34 = 8 pairs x 4 probes + the 2 A18 D2 rendering-probe
+  requests); ``injection.MAX_PROBES`` (24) stays untouched.
+- **A18 D2 (rendering-context proof)** — when the jsonxss echo verdict is
+  positive for a JSON body field, ONE conditional probe pair is issued at
+  runner level (after the pair loop): POST the pinned tag
+  ``<i id="cvehunter-xss-render-4b9d1f">vh</i>`` to the endpoint, then GET
+  ``<endpoint>/view``. Verdicts: tag VERBATIM in the view HTML -> the
+  finding states both legs (echoed verbatim + the target's own consumer
+  serves it unescaped — demonstrated, not assumed) and appends the
+  ``RENDERING CONTEXT:`` evidence line + the trimmed view snippet; view
+  missing/unreachable -> the finding stands on the echo verdict alone with
+  the exact ``RENDERING CONTEXT: unavailable (no view endpoint)`` line.
+  Discovered endpoints whose GET response is ``text/html`` (the view
+  companion) are EXCLUDED at discovery (0 probes, not in
+  ``meta["endpoints"]``/``candidates``). Safe direction: the safe endpoint
+  never echoes the marker (zero findings) and renders the tag escaped
+  (no verbatim tag).
 - **SQLi-in-JSON** — detection markers IDENTICAL to ``injection._detect_sql_i``
   (status-based + ``error``-in-body): a pinned SQLi marker present in the
   quote-probe body but not the baseline, OR HTTP 500 + ``error`` in the
@@ -33,8 +48,9 @@ fields on discovered JSON endpoints. The A17 pinned shape, enforced in code:
   ``jsonxss-<ep>-<field>`` where ep = the endpoint's path segments joined
   with ``-`` (api/login -> ``api-login``) and field = ``injection._slug`` —
   PINNED ids ``jsonsqli-api-login-user`` (CRITICAL 9.1, CWE-89, A03) /
-  ``jsonxss-api-comment-body`` (HIGH 7.5, CWE-79, A03); categories
-  ``jsonsqli`` / ``jsonxss``.
+  ``jsonxss-api-comment-body`` (HIGH 8.2, CWE-79, A03); categories
+  ``jsonsqli`` / ``jsonxss``. Scores are DERIVED from the vector via
+  ``bounty.derived_score`` (A18 D1 — no hand-written score literals).
 - **evidence** — the full compact JSON request (single line, the exact body
   sent) + the single detection marker line; NEVER the full response dump.
 - **bounds** — request body <= 2 KiB; response cap 128 KiB; ALWAYS stateless
@@ -51,15 +67,18 @@ import re
 import urllib.parse
 
 from . import gate
+from .bounty import _sev_band, derived_score
 from .injection import SQLI_MARKERS, XSS_MARKER, _decode, _slug
 from .recon import (
     RECON_TIMEOUT, USER_AGENT, _OPENER, _fetch, _header_list, _safe_close,
 )
 
-#: pinned per-site probe budget (A17 Scope 1): 8 pairs x 4 probes.
+#: pinned per-site probe budget (A17 Scope 1 + A18 D2): 8 pairs x 4 probes
+#: + the 2 rendering-probe requests (the tag POST + the companion view
+#: GET, issued once when the jsonxss echo verdict is positive).
 #: This is jsonapi's OWN budget constant — injection.MAX_PROBES (24) is
 #: unchanged and belongs to the injection family.
-MAX_PROBES = 32
+MAX_PROBES = 34
 #: pinned response body cap per probe (128 KiB).
 BODY_CAP = 128 * 1024
 #: pinned request body cap (2 KiB).
@@ -76,6 +95,13 @@ PINNED_FIELDS = (
 FIELD_CAP = 2
 #: the C2 HTML probe value (4th probe of every pair, pinned).
 XSS_HTML_PROBE = "cvehunter_xss_html_7c2d4e<b>x</b>"
+#: A18 D2: the rendering-context probe tag (pinned) — posted to the
+#: positive jsonxss endpoint, then the companion ``<endpoint>/view`` is
+#: GET'd; the tag appearing VERBATIM (unescaped) in the view HTML is the
+#: escaping proof (executability demonstrated).
+RENDER_PROBE_TAG = '<i id="cvehunter-xss-render-4b9d1f">vh</i>'
+#: the verbatim substring that must be present in the view HTML.
+RENDER_TAG_NEEDLE = '<i id="cvehunter-xss-render-4b9d1f">'
 #: discovery page budget (2xx pages count) — same bounded shape as the A16
 #: shared scanner (stateless transport).
 PAGE_BUDGET = 6
@@ -121,6 +147,11 @@ def discover_endpoints(site: dict) -> list[str]:
     in ``.json``; deterministic first-seen order; cap ``MAX_ENDPOINTS``.
     Path-hint based only — no probing of endpoint candidates, no extra
     requests beyond the bounded page scan. Never raises.
+
+    A18 D2 (view-endpoint exclusion, pinned): a discovered candidate whose
+    GET response is ``text/html`` (the view companion, linked on the home
+    page) is EXCLUDED from the returned endpoint list — it adds 0 probes
+    and is not counted in ``meta["endpoints"]``/``candidates``.
     """
     url = str(site.get("url") or "")
     if not url:
@@ -170,7 +201,10 @@ def discover_endpoints(site: dict) -> list[str]:
                 continue
             seen.add(key)
             out.append(tgt)
-    return out
+    # A18 D2 (view-endpoint exclusion, pinned): exclude discovered
+    # candidates whose GET response is text/html (the view companion) —
+    # they add 0 probes and are not counted in endpoints/candidates.
+    return [u for u in out if not _is_html_view(u)]
 
 
 def _ep(url: str) -> str:
@@ -237,14 +271,20 @@ def _jsonsqli_finding(endpoint: str, field: str, sig: str,
                       r_base: dict, r_q: dict, meta_q: dict) -> dict:
     path = urllib.parse.urlparse(endpoint).path
     q_body = _decode(r_q.get("body", b""))
+    vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N"
+    score = derived_score(vector)  # A18 D1: 9.1 (unchanged)
+    if r_q.get("kind") == "http" and r_q.get("status") is not None:
+        resp_line = f"RESPONSE: HTTP/1.1 {r_q['status']} ({len(q_body)} bytes)"
+    else:
+        resp_line = "RESPONSE: (no response captured)"  # A18 D3 (H1)
     return {
         "category": "jsonsqli",
         "check_id": f"jsonsqli-{_ep(endpoint)}-{_slug(field)}",
         "title": (f"SQL injection in JSON field '{field}' on {path} "
                   f"(JSON API)"),
-        "severity": "Critical",
-        "cvss_score": 9.1,
-        "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+        "severity": _sev_band(score).title(),
+        "cvss_score": score,
+        "cvss_vector": vector,
         "cwe": "CWE-89",
         "owasp": OWASP_JSON,
         "description": (
@@ -266,6 +306,7 @@ def _jsonsqli_finding(endpoint: str, field: str, sig: str,
             "REQUEST_HEADER: Content-Type: application/json\n"
             f"REQUEST_BODY: {meta_q['body']}\n"
             "---\n"
+            f"{resp_line}\n"
             f"DETECTION: {sig} (status={r_q.get('status')})\n"
             f"MARKER LINE: {_marker_line(q_body, sig)}"
         ),
@@ -306,13 +347,19 @@ def _jsonxss_finding(endpoint: str, field: str, r_x: dict,
     body = _decode(r_x.get("body", b""))
     marker_line = next((l.strip() for l in body.splitlines()
                         if XSS_MARKER in l), "")
+    vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:L/A:N"
+    score = derived_score(vector)  # A18 D1: official score of the vector (8.2)
+    if r_x.get("kind") == "http" and r_x.get("status") is not None:
+        resp_line = f"RESPONSE: HTTP/1.1 {r_x['status']} ({len(body)} bytes)"
+    else:
+        resp_line = "RESPONSE: (no response captured)"  # A18 D3 (H1)
     return {
         "category": "jsonxss",
         "check_id": f"jsonxss-{_ep(endpoint)}-{_slug(field)}",
         "title": (f"XSS in JSON field '{field}' on {path} (JSON API)"),
-        "severity": "High",
-        "cvss_score": 7.5,
-        "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:L/A:N",
+        "severity": _sev_band(score).title(),
+        "cvss_score": score,
+        "cvss_vector": vector,
         "cwe": "CWE-79",
         "owasp": OWASP_JSON,
         "description": (
@@ -333,6 +380,7 @@ def _jsonxss_finding(endpoint: str, field: str, r_x: dict,
             "REQUEST_HEADER: Content-Type: application/json\n"
             f"REQUEST_BODY: {meta_x['body']}\n"
             "---\n"
+            f"{resp_line}\n"
             "DETECTION: marker reflected verbatim in JSON response body\n"
             f"MARKER LINE: {marker_line[:_MARKER_LINE_CAP]}"
         ),
@@ -410,6 +458,79 @@ def _probe_pair(endpoint: str, field: str) -> tuple[list[dict], int]:
     return findings, probes
 
 
+def _is_html_view(url: str) -> bool:
+    """A18 D2 (view-endpoint exclusion, pinned): True when the discovered
+    endpoint's GET response is ``text/html`` (the view companion, linked
+    on the home page). Such endpoints are excluded from the JSON field
+    probe pairs — they add 0 probes and are not counted in
+    ``meta["endpoints"]``/``candidates``. Stateless GET, bounded body,
+    never raises."""
+    r = _fetch(url, USER_AGENT, RECON_TIMEOUT, _PAGE_BODY_CAP)
+    if r.get("kind") != "http":
+        return False
+    ctype = next((v for k, v in r.get("headers", [])
+                  if k.lower() == "content-type"), "")
+    return "text/html" in (ctype or "").lower()
+
+
+def _update_jsonxss_render(fnd: dict, endpoint: str, field: str,
+                           view: str, r_tag: dict, r_view: dict) -> None:
+    """A18 D2: append the rendering-context verdict to the jsonxss
+    finding.
+
+    Verdicts (pinned):
+    - tag VERBATIM (unescaped) in the view HTML -> the XSS claim is
+      demonstrated, not assumed (the tag IS the escaping proof);
+    - view missing (404) or unreachable -> the finding stands on the echo
+      verdict ALONE, with the exact fallback evidence line and NO
+      'executability demonstrated' claim.
+    """
+    path = urllib.parse.urlparse(endpoint).path
+    view_body = ""
+    if r_view.get("kind") == "http":
+        view_body = _decode(r_view.get("body", b""))
+    if (r_view.get("status") == 200 and RENDER_TAG_NEEDLE in view_body):
+        fnd["description"] = (
+            f"The inert marker posted in JSON field '{field}' to {path} "
+            "was echoed verbatim in the JSON response, and the target's "
+            "own consumer endpoint (the companion view) serves it "
+            "UNESCAPED into HTML — the XSS claim is demonstrated, "
+            "not assumed."
+        )
+        fnd["evidence"] += (
+            "\n"
+            f"RENDERING CONTEXT: POST {endpoint} -> "
+            f"{r_tag.get('status', 200)}; GET {view} -> 200; probe tag "
+            "served verbatim-unescaped in HTML body context "
+            "(executability demonstrated)\n"
+            "VIEW SNIPPET (first 1200 bytes):\n"
+            + view_body.strip()[:1200]
+        )
+        return
+    if r_view.get("kind") != "http" or r_view.get("status") == 404:
+        # view absent / unreachable — the pinned fallback branch.
+        fnd["description"] = (
+            f"The inert marker posted in JSON field '{field}' to {path} "
+            "was echoed verbatim in the JSON response (no "
+            "rendering-context endpoint present — executability "
+            "NOT demonstrated)."
+        )
+        fnd["evidence"] += ("\nRENDERING CONTEXT: unavailable "
+                           "(no view endpoint)")
+    else:
+        # view present but the tag is NOT verbatim (rendered escaped or
+        # absent) — NO 'executability demonstrated' claim.
+        fnd["description"] = (
+            f"The inert marker posted in JSON field '{field}' to {path} "
+            "was echoed verbatim in the JSON response (executability "
+            "NOT demonstrated)."
+        )
+        fnd["evidence"] += ("\nRENDERING CONTEXT: probe tag not served "
+                           "verbatim in the companion view (rendered "
+                           "escaped or absent — executability not "
+                           "demonstrated)")
+
+
 def run_jsonapi(site: dict) -> tuple[int, list[dict], str, dict]:
     """Run the JSON API family (permission ``full`` only, ALWAYS stateless).
 
@@ -424,6 +545,9 @@ def run_jsonapi(site: dict) -> tuple[int, list[dict], str, dict]:
             {"endpoints": 0, "fields": 0, "candidates": 0}
 
     endpoints = discover_endpoints(site)
+    # (A18 D2 view-endpoint exclusion is applied inside
+    # discover_endpoints: text/html candidates are already out of the
+    # list, so meta["endpoints"]/candidates carry them not at all.)
     fields = field_candidates()
     if not endpoints or not fields:
         return 0, [], "candidates=0", \
@@ -434,14 +558,36 @@ def run_jsonapi(site: dict) -> tuple[int, list[dict], str, dict]:
     pairs = [(ep, f) for ep in endpoints for f in fields]
     findings: list[dict] = []
     requests = 0
+    # A18 D2: the positive jsonxss pairs (endpoint, field, finding) —
+    # the input of the conditional rendering-context probe.
+    jsonxss_pos: list[tuple[str, str, dict]] = []
     for ep, f in pairs:
         if requests >= MAX_PROBES:
             break
         pair_findings, n = _probe_pair(ep, f)
         requests += n
         findings.extend(pair_findings)
+        for fnd in pair_findings:
+            if fnd.get("category") == "jsonxss":
+                jsonxss_pos.append((ep, f, fnd))
         if requests >= MAX_PROBES:
             break
+
+    # A18 D2: the conditional rendering-context probe (runner level,
+    # issued AFTER the positive jsonxss echo verdict — same
+    # conditional-probe pattern as A17 C2): the tag POST goes through
+    # the same _post_json helper as the field probes; the companion
+    # view GET uses the GET transport. 2 requests per positive pair.
+    for ep, f, fnd in jsonxss_pos:
+        if requests + 2 > MAX_PROBES:
+            break  # the probe pair must fit whole inside the budget
+        tag_body = json.dumps({f: RENDER_PROBE_TAG}, separators=(",", ":"))
+        r_tag, _meta_t = _post_json(ep, tag_body)
+        requests += 1
+        view = ep + "/view"
+        r_view = _fetch(view, USER_AGENT, RECON_TIMEOUT, BODY_CAP)
+        requests += 1
+        _update_jsonxss_render(fnd, ep, f, view, r_tag, r_view)
 
     if findings:
         note = f"{len(findings)} jsonapi finding(s) in {requests} probes"
@@ -457,4 +603,5 @@ __all__ = [
     "run_jsonapi", "discover_endpoints", "field_candidates",
     "MAX_PROBES", "BODY_CAP", "REQ_BODY_CAP", "MAX_ENDPOINTS",
     "PINNED_FIELDS", "FIELD_CAP", "XSS_HTML_PROBE",
+    "RENDER_PROBE_TAG", "RENDER_TAG_NEEDLE",
 ]

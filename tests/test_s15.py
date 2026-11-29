@@ -528,7 +528,7 @@ def test_severity_heuristic_pinned():
                "payment", "document", "order", "Invoices"):
         assert idor.severity_for(ep) == "Critical", ep
     for ep in ("notes", "docs", "items", "root"):
-        assert idor.severity_for(ep) == "High", ep
+        assert idor.severity_for(ep) == "Medium", ep
 
 
 def test_strip_volatile_and_signature_deterministic():
