@@ -58,7 +58,8 @@ def _parse_poc(evidence: str) -> dict:
     """
     ev = evidence or ""
     out = {"method": "", "url": "", "body": "", "cookie": "", "status": "",
-           "resp_body": "", "detection": "", "escaping": "", "replay": ""}
+           "resp_body": "", "detection": "", "escaping": "", "replay": "",
+           "tag_reflection": ""}
     m = re.search(r"^REQUEST: (\S+) (\S+)", ev, re.M)
     if m:
         out["method"], out["url"] = m.group(1).upper(), m.group(2)
@@ -106,6 +107,13 @@ def _parse_poc(evidence: str) -> dict:
     m = re.search(r"^EXECUTION REPLAY PAYLOAD: .*$", ev, re.M)
     if m:
         out["replay"] = m.group(0).strip()
+    # A20 D2: the stored TAG REFLECTION line (appended only on the
+    # verbatim branch at detection time) — rendered as its own line
+    # (md) / escaped paragraph (html) between the ESCAPING and the
+    # EXECUTION REPLAY PAYLOAD lines (the A20 three-line order).
+    m = re.search(r"^TAG REFLECTION: (.*)$", ev, re.M)
+    if m:
+        out["tag_reflection"] = m.group(1).strip()
     return out
 
 
@@ -930,20 +938,26 @@ def _c1_cvss_line(f: dict, authed: bool) -> dict | None:
     if score <= 0.0:
         return None
     band = _sev_band(score)
-    # A19 D4: the pinned BUSINESS-justification clause (report-7 style) —
-    # keyed to the narrowest discriminator (check_id prefix
-    # ``sqli-admin.php-``) on this authed (cookie-carrying) c1 path ONLY;
-    # for every other authed finding the clause is the empty string ->
-    # the rendered line is BYTE-IDENTICAL to A17/A18 (all three A17 C1
-    # pinned substrings preserved by construction).
-    business_clause = ""
     if str(f.get("check_id") or "").startswith("sqli-admin.php-"):
-        business_clause = ("business case: SQLi on the privileged members "
-                           "table = full credential/PII exposure across all "
-                           "accounts; ")
+        # A20 D1: the sqli-admin finding mirrors the idor-invoices C4
+        # pattern — the headline label is the STORED severity (CRITICAL,
+        # matching the [CRITICAL] title — the A17/A19 label-vs-base
+        # tension is gone) and the rationale line is the self-contained
+        # business rationale. The 8.8 stays the official _cvss31_score
+        # derivation of the PR:L vector (A17 C1 invariant: score always
+        # derived, never pinned — only the LABEL moves HIGH -> CRITICAL).
+        # No "A14 batch rating", no "Scanner rating:" on this finding.
+        rating_line = (f"Severity rationale: {stored_sev} "
+                       f"(business rating — SQLi on the privileged members "
+                       f"table = full credential/PII exposure across all "
+                       f"accounts) vs CVSS base {score:.1f} ({band}, PR:L)")
+        return {"label": stored_sev, "score": score, "vector": vec,
+                "rating_line": rating_line}
+    # A17 C1: every OTHER authed finding keeps the A17 "Scanner rating:"
+    # line BYTE-IDENTICAL (the A19 D4 business_clause was keyed to
+    # sqli-admin, handled above — empty here).
     rating_line = (f"Scanner rating: {stored_sev} (A14 batch rating — "
-                   f"{business_clause}the technical base with PR:L is "
-                   f"{band} {score:.1f})")
+                   f"the technical base with PR:L is {band} {score:.1f})")
     return {"label": band, "score": score, "vector": vec,
             "rating_line": rating_line}
 
@@ -1471,6 +1485,11 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
             # A17 C2 (Phase 4): the stored ESCAPING CHECK line, rendered
             # from the finding's own evidence (additive line only).
             esc = [f"ESCAPING CHECK: {poc['escaping']}"]
+            # A20 D2: the stored TAG REFLECTION line — between the
+            # ESCAPING line and the EXECUTION REPLAY PAYLOAD line (the
+            # pinned A20 three-line order).
+            if poc.get("tag_reflection"):
+                esc.append(f"TAG REFLECTION: {poc['tag_reflection']}")
             # A19 D3: the stored D1 line — IMMEDIATELY AFTER the
             # ESCAPING CHECK line (consecutive lines; the A6 pin).
             if poc.get("replay"):
@@ -1581,6 +1600,11 @@ def _poc_section_html(f: dict, sessions: list[dict]) -> str:
             # A17 C2 (Phase 4): the stored ESCAPING CHECK line (additive).
             + (f"<p>ESCAPING CHECK: {_e(poc['escaping'])}</p>"
                if poc.get("escaping") else "")
+            # A20 D2: the stored TAG REFLECTION line — ESCAPED (never a
+            # raw '<b>' tag in the .html), between the ESCAPING and the
+            # REPLAY paragraphs (the A20 three-line order).
+            + (f"<p>TAG REFLECTION: {_e(poc['tag_reflection'])}</p>"
+               if poc.get("tag_reflection") else "")
             # A19 D3: the stored D1 line — ESCAPED (never a raw
             # '<img src=x onerror=' tag in the .html), IMMEDIATELY
             # AFTER the ESCAPING CHECK paragraph (xss finding only).

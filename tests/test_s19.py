@@ -51,6 +51,11 @@ ESCAPING_ESCAPED = (
     "ESCAPING CHECK: escaped (reflected but not executable as-is) — "
     "demonstrate with a browser PoC before submitting")
 
+#: A20 D2: the pinned TAG REFLECTION evidence line (byte-exact).
+TAG_REFLECTION = (
+    "TAG REFLECTION: " + XSS_HTML_PROBE +
+    " — served UNESCAPED in the response (live element, captured verbatim)")
+
 #: A19 pinned file names (the launcher's own — never derived).
 PORT_FILE = "/tmp/vh_xssbeacon_6d4e2a_port"
 HITS_FILE = "/tmp/vh_xssbeacon_6d4e2a_hits"
@@ -253,9 +258,9 @@ def test_d1_unescaped_branch_two_line_tail_and_literal(home, monkeypatch):
         _req, findings, _note = injection.run_injection(site, session=None)
         xss = [f for f in findings if f["check_id"] == "xss-login.php-password"]
         assert len(xss) == 1
-        # the EXACT two-line tail (A1(i))
+        # the EXACT three-line tail (A1(i) → A20)
         assert xss[0]["evidence"].endswith(
-            ESCAPING_VERBATIM + "\n" + D1_LINE)
+            ESCAPING_VERBATIM + "\n" + TAG_REFLECTION + "\n" + D1_LINE)
         # the line equals the byte-exact pinned literal (hardcoded)
         assert D1_LINE in xss[0]["evidence"]
         # and the constant equals the same hardcoded literal
@@ -435,7 +440,7 @@ def test_d3_xss_section_and_evidence_line_md_and_html(home, monkeypatch):
     triple-backticks."""
     monkeypatch.setattr(bounty, "utc_now_iso",
                         lambda: "2026-11-29T00:00:00Z")
-    f = _xss_finding(extra=ESCAPING_VERBATIM + "\n" + D1_LINE)
+    f = _xss_finding(extra=ESCAPING_VERBATIM + "\n" + TAG_REFLECTION + "\n" + D1_LINE)
     _seed(home, "a19v1", f)
     assert bounty.run_bounty({"name": "a19v1", "url": "http://127.0.0.1:9999/",
                               "permission": "full"},
@@ -445,7 +450,9 @@ def test_d3_xss_section_and_evidence_line_md_and_html(home, monkeypatch):
     assert D1_LINE in md
     ml = md.split("\n")
     assert (ml.index(ESCAPING_VERBATIM) + 1
-            == ml.index(D1_LINE)), "D1 line must follow the ESCAPING line"
+            == ml.index(TAG_REFLECTION)), "TAG REFLECTION must follow the ESCAPING line"
+    assert (ml.index(TAG_REFLECTION) + 1
+            == ml.index(D1_LINE)), "D1 line must follow the TAG REFLECTION line"
     # the 3.5 section with the pinned prose
     assert "### 3.5 EXECUTION REPLAY (live browser)" in md
     assert ("This replay uses a real headless browser; the scanner itself "
@@ -629,10 +636,9 @@ def test_d4_sqli_admin_business_clause_and_pins(home, monkeypatch):
                         lambda: "2026-11-29T00:00:00Z")
     cookie = "sessi" + "on=member_session_value"
     D4_LINE = (
-        "Scanner rating: CRITICAL (A14 batch rating — business case: "
-        "SQLi on the privileged members table = full credential/PII "
-        "exposure across all accounts; the technical base with PR:L "
-        "is HIGH 8.8)")
+        "Severity rationale: CRITICAL (business rating — SQLi on the "
+        "privileged members table = full credential/PII exposure across "
+        "all accounts) vs CVSS base 8.8 (HIGH, PR:L)")
     base = {
         "category": "injection",
         "title": "SQL injection detected on parameter 'name'",
@@ -660,10 +666,10 @@ def test_d4_sqli_admin_business_clause_and_pins(home, monkeypatch):
     assert D4_LINE in md
     assert D4_LINE in html
     assert md.count(D4_LINE) == 1
-    # the three A17-pinned substrings (preserved by construction)
-    assert "Scanner rating: CRITICAL" in md
-    assert "(A14 batch rating" in md
-    assert "the technical base with PR:L is HIGH 8.8" in md
+    # the three A17-pinned substrings (A20: the D1 rationale needles)
+    assert "Severity rationale: CRITICAL" in md
+    assert "business rating" in md
+    assert "vs CVSS base 8.8 (HIGH, PR:L)" in md
 
     fn = dict(base, check_id="sqli-orders.php-id",
               title="SQL injection detected on parameter 'id'")

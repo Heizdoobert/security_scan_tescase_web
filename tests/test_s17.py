@@ -635,11 +635,11 @@ def test_c1_authed_sqli_report_pr_l_and_scanner_rating(home, monkeypatch,
     md, html = _read_bounty(home, "a17c1", "sqli-admin.php-name")
     # the pinned C1 calibration lines (8.8 = official CVSS 3.1 recomputation
     # of the PR:L variant of the stored C:H/I:H/A:H vector — R1 BUG-1)
-    assert "HIGH — CVSS 8.8" in md
+    assert "CRITICAL — CVSS 8.8" in md
     assert "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H" in md
-    assert "Scanner rating: CRITICAL" in md
-    assert "(A14 batch rating" in md
-    assert "the technical base with PR:L is HIGH 8.8" in md
+    assert "Severity rationale: CRITICAL" in md
+    assert "business rating" in md
+    assert "vs CVSS base 8.8 (HIGH, PR:L)" in md
     # NO PR:N on the finding's CVSS line (section 1)
     sev_block = md.split("## 1. Severity", 1)[1].split(
         "## 2. Business Impact", 1)[0]
@@ -650,9 +650,9 @@ def test_c1_authed_sqli_report_pr_l_and_scanner_rating(home, monkeypatch,
     assert f"Cookie: {cookie}" in md
     assert f"Cookie: {cookie}" in html
     # the html mirrors the C1 lines
-    assert "HIGH — CVSS 8.8" in html
+    assert "CRITICAL — CVSS 8.8" in html
     assert "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H" in html
-    assert "Scanner rating: CRITICAL" in html
+    assert "Severity rationale: CRITICAL" in html
     assert "```" not in html
 
 
@@ -787,6 +787,7 @@ def test_c2_live_verbatim_branch_on_8091_shape(home, target):
     # by construction, so the stored tail is the two-line tail.
     assert xss[0]["evidence"].endswith(
         injection.ESCAPING_VERBATIM_LINE + "\n"
+        + injection.XSS_TAG_REFLECTION_LINE + "\n"
         + injection.XSS_EXEC_REPLAY_LINE)
     # _detect_xss unchanged: exactly 1 probe (test_s13.py:211-212 pin)
     f1, n1 = injection._detect_xss(
@@ -1148,7 +1149,7 @@ def test_sqli_admin_report_only_c1_lines_differ(home, monkeypatch, capsys):
     assert "only the public login form" not in md
     # the ONLY section-1 change is the C1 pair (badge + rating kept)
     assert md.startswith("# [CRITICAL]")
-    assert "HIGH — CVSS 8.8" in md  # R1 BUG-1: recomputed, not pinned
-    assert "Scanner rating: CRITICAL" in md
+    assert "CRITICAL — CVSS 8.8" in md  # A20 D1: label CRITICAL (recomputed score kept)
+    assert "Severity rationale: CRITICAL" in md
     for bad in ("alice123", "bob123", "admin123"):
         assert bad not in md and bad not in html

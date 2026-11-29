@@ -86,6 +86,19 @@ XSS_EXEC_REPLAY_LINE = (
     " — beacon listener 127.0.0.1:18199; a browser loading the "
     "reflected page fires it (replay in section 3.5)")
 
+#: A20 D2: the pinned TAG REFLECTION evidence line (BYTE-EXACT — the
+#: A6 needle). Appended ONLY on the unescaped-verbatim branch,
+#: immediately AFTER the ESCAPING CHECK line and BEFORE the
+#: EXECUTION REPLAY PAYLOAD line (the A20 three-line order). The probe literal
+#: (XSS_HTML_PROBE) is carried VERBATIM — it IS the proof (the live
+#: reflected tag, as the jsonxss view snippet already shows). ZERO
+#: new probes (the XSS_HTML_PROBE is already sent; its verbatim
+#: reflection is what fired ESCAPING_VERBATIM_LINE).
+XSS_TAG_REFLECTION_LINE = (
+    "TAG REFLECTION: " + XSS_HTML_PROBE +
+    " — served UNESCAPED in the response (live element, "
+    "captured verbatim)")
+
 OWASP_INJECTION = "A03:2021 Injection"
 
 
@@ -546,6 +559,14 @@ def run_injection(site: dict, session=None) -> tuple[int, list[dict], str]:
                 if (r_esc is not None and r_esc.get("kind") == "http"
                         and XSS_HTML_PROBE in _decode(r_esc.get("body", b""))):
                     f2["evidence"] += "\n" + ESCAPING_VERBATIM_LINE
+                    # A20 D2: the pinned TAG REFLECTION evidence line —
+                    # appended ONLY on the unescaped-verbatim branch,
+                    # immediately AFTER the ESCAPING CHECK line and
+                    # BEFORE the EXECUTION REPLAY PAYLOAD line (the D1
+                    # order). Static text: ZERO new probes (the
+                    # XSS_HTML_PROBE is already sent; its verbatim
+                    # reflection is what fired ESCAPING_VERBATIM_LINE).
+                    f2["evidence"] += "\n" + XSS_TAG_REFLECTION_LINE
                     # A19 D1: the pinned EXECUTION REPLAY evidence line —
                     # appended ONLY on the unescaped-verbatim branch
                     # (precision over recall), immediately after the
