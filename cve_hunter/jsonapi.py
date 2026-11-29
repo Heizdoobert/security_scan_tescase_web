@@ -69,6 +69,10 @@ import urllib.parse
 from . import gate
 from .bounty import _sev_band, derived_score
 from .injection import SQLI_MARKERS, XSS_MARKER, _decode, _slug
+# A19 D2: single source of truth (contract adjudication 6) — the A19
+# beacon constants are DEFINED in injection.py and IMPORTED here (the
+# jsonapi -> injection import direction is pre-existing; no circularity).
+from .injection import BEACON_PORT, BEACON_TOKEN, XSS_EXEC_BEACON
 from .recon import (
     RECON_TIMEOUT, USER_AGENT, _OPENER, _fetch, _header_list, _safe_close,
 )
@@ -102,6 +106,13 @@ XSS_HTML_PROBE = "cvehunter_xss_html_7c2d4e<b>x</b>"
 RENDER_PROBE_TAG = '<i id="cvehunter-xss-render-4b9d1f">vh</i>'
 #: the verbatim substring that must be present in the view HTML.
 RENDER_TAG_NEEDLE = '<i id="cvehunter-xss-render-4b9d1f">'
+#: A19 D2: the pinned additive evidence line (BYTE-EXACT — the A6 needle).
+#: Appended ONLY on the verbatim rendering-context branch, immediately
+#: after the RENDERING CONTEXT line and before the VIEW SNIPPET header.
+JSONXSS_EXEC_REPLAY_LINE = (
+    "EXECUTION REPLAY PAYLOAD: " + XSS_EXEC_BEACON +
+    " — beacon listener 127.0.0.1:18199; a browser loading the "
+    "companion view fires it (replay in section 3.6)")
 #: discovery page budget (2xx pages count) — same bounded shape as the A16
 #: shared scanner (stateless transport).
 PAGE_BUDGET = 6
@@ -503,6 +514,10 @@ def _update_jsonxss_render(fnd: dict, endpoint: str, field: str,
             f"{r_tag.get('status', 200)}; GET {view} -> 200; probe tag "
             "served verbatim-unescaped in HTML body context "
             "(executability demonstrated)\n"
+            # A19 D2: the pinned EXECUTION REPLAY line — BETWEEN the
+            # RENDERING CONTEXT line and the VIEW SNIPPET header
+            # (verbatim branch only; static text, ZERO new probes).
+            + JSONXSS_EXEC_REPLAY_LINE + "\n"
             "VIEW SNIPPET (first 1200 bytes):\n"
             + view_body.strip()[:1200]
         )

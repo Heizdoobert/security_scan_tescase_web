@@ -68,6 +68,24 @@ ESCAPING_ESCAPED_LINE = (
     "ESCAPING CHECK: escaped (reflected but not executable as-is) — "
     "demonstrate with a browser PoC before submitting")
 
+#: A19 D1: the pinned XSS EXECUTION REPLAY beacon — non-secret canary
+#: (SSRF `vh_ssrf_canary_5e8a1c` pattern), loopback-only, one-shot
+#: fetch, img+onerror (single tag, survives body AND attribute
+#: contexts). It fires ONLY in a real browser during the D3 replay;
+#: the scanner is headless and adds ZERO detection-time probes.
+BEACON_PORT = 18199
+BEACON_TOKEN = "vh_xss...4e2a"
+XSS_EXEC_BEACON = (
+    '<img src=x onerror="fetch(\'http://127.0.0.1:18199/vh-xssbeacon_6d4e2a\')">'
+)
+#: A19 D1: the pinned additive evidence line (BYTE-EXACT — the A6 needle).
+#: Appended ONLY on the unescaped-verbatim branch (precision over
+#: recall), immediately after ESCAPING_VERBATIM_LINE.
+XSS_EXEC_REPLAY_LINE = (
+    "EXECUTION REPLAY PAYLOAD: " + XSS_EXEC_BEACON +
+    " — beacon listener 127.0.0.1:18199; a browser loading the "
+    "reflected page fires it (replay in section 3.5)")
+
 OWASP_INJECTION = "A03:2021 Injection"
 
 
@@ -528,6 +546,12 @@ def run_injection(site: dict, session=None) -> tuple[int, list[dict], str]:
                 if (r_esc is not None and r_esc.get("kind") == "http"
                         and XSS_HTML_PROBE in _decode(r_esc.get("body", b""))):
                     f2["evidence"] += "\n" + ESCAPING_VERBATIM_LINE
+                    # A19 D1: the pinned EXECUTION REPLAY evidence line —
+                    # appended ONLY on the unescaped-verbatim branch
+                    # (precision over recall), immediately after the
+                    # ESCAPING CHECK line. Static text: ZERO new probes
+                    # (the beacon fires only in the D3 browser replay).
+                    f2["evidence"] += "\n" + XSS_EXEC_REPLAY_LINE
                 else:
                     f2["evidence"] += "\n" + ESCAPING_ESCAPED_LINE
                 requests += 1

@@ -1,0 +1,404 @@
+A19 acceptance log — generator run (contracts/s19.md, A0–A12)
+Date: 2026-11-29 (Asia/Bangkok, UTC+7)
+Environment: cd /mnt/second_drive/cve-hunter && . .venv/bin/activate
+Python 3.14.4 (stdlib only, zero new dependencies); Google Chrome
+158.0.8127.88 at /usr/bin/google-chrome. Targets 8091/8092/8093 up for the
+whole run; port 18199 free before each replay (the blocks' kill-guard handles
+the still-alive listener between replays, per A3.4's note).
+
+================================================================================
+A0 (environment + git hygiene)
+================================================================================
+$ curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8091/
+200
+$ curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8092/
+200
+$ curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8093/
+200
+$ command -v google-chrome
+/usr/bin/google-chrome
+$ python -c "import cve_hunter.injection, cve_hunter.jsonapi, cve_hunter.bounty"
+(exit 0, no output)
+$ git status --short          # pre-commit, the A0 fence check
+ M cve_hunter/bounty.py
+ M cve_hunter/injection.py
+ M cve_hunter/jsonapi.py
+ M tests/test_s17.py
+?? contracts/s19.md
+?? tasks/a19-generator-brief.md
+?? tasks/plan-a19-xss-execution.md
+?? tests/test_s19.py
+RESULT: no modified/untracked files outside the A12 fence; the allowed
+untracked A19 inputs (contracts/s19.md, tasks/plan-a19-xss-execution.md,
+tasks/a19-generator-brief.md) are absorbed by the final commit together with
+this log. A0 PASS.
+
+================================================================================
+A1 (new test suite)
+================================================================================
+$ python -m pytest tests/test_s19.py -q
+.............                                                            [100%]
+13 passed in 5.53s
+Coverage of A1(i)–(xi) in tests/test_s19.py:
+ (i)   test_d1_unescaped_branch_two_line_tail_and_literal — unescaped branch
+       ends with EXACTLY ESCAPING_VERBATIM + "\n" + D1 line (hardcoded
+       byte-exact literal); the D1 line equals the hardcoded contract literal;
+       absent on the escaped branch and on the sqli finding of the same run.
+ (ii)  test_d1_zero_beacon_traffic_in_request_log — hermetic request log
+       (injection + jsonapi families): NO request path/body contains
+       'vh_xssbeacon'.
+ (iii) test_d2_line_between_rendering_context_and_view_snippet — index order
+       RENDERING CONTEXT < D2 line < VIEW SNIPPET; absent on the escaped
+       branch and on the view-absent fallback branch.
+ (iv)  test_constants_single_source_and_literals — jsonapi imports the
+       injection constants; all three equal the contract's byte-exact literals
+       (18199 / "vh_xss...4e2a" / the beacon tag).
+ (v)   test_d3_xss_section_and_evidence_line_md_and_html,
+       test_d3_jsonxss_section_and_evidence_line, test_d3_gate_closed_zero_
+       tokens — evidence line (byte-exact .md, escaped .html) in pinned
+       position; 3.5/3.6 sections with pinned prose + bash block (CHROME
+       resolution line, python3 -c launcher, pinned port file names, chrome
+       command line) + expected-hit line; html twin: no raw
+       '<img src=x onerror=', h3 heading, zero triple-backticks; gate closed:
+       zero EXECUTION REPLAY tokens.
+ (vi)  test_d3_additive_scope_other_categories_zero_tokens — seeded sqli
+       (authed C1 shape), lfi, ssrf, oredirect, jsonsqli, idor: zero tokens
+       in md AND html.
+ (vii) test_d3_determinism_two_renders_byte_identical — two renders
+       byte-identical (timestamp pinned => byte-exact, implies the contract's
+       'modulo the _Report generated line').
+ (viii) test_d4_sqli_admin_business_clause_and_pins — exact pinned rating line
+       byte-exact + the three A17 substrings; authed non-sqli-admin finding
+       renders the line WITHOUT 'business case' (byte-identical to A17/A18).
+ (ix)  test_beacon_launcher_subprocess_unit — rm stale port/hits files; execute
+       bounty._BEACON_LAUNCHER_CMD as subprocess; bounded wait for the port
+       file; GET token path -> 200 + exact token body; GET /other -> 404; hit
+       file line starts 'GET /vh-xssbeacon_6d4e2a'; killed; port RELEASED
+       (connect refused).
+ (x)   test_d3_rendered_blocks_pass_bash_n — both rendered blocks pass
+       `bash -n` (extracted exactly as the A3 sed commands do).
+ (xi)  test_single_source_tie_beacon_constants — see CONTRACT FLAG below.
+
+CONTRACT FLAG (A1(xi), per the generator brief — reported, not improvised):
+A1(xi)'s literal assertion `injection.XSS_EXEC_BEACON in
+bounty._BEACON_LAUNCHER_CMD` is unsatisfiable against the D3 byte-pinned
+launcher: the pinned `python3 -c "…"` one-liner (contract-verified
+executable-as-printed) carries the TOKEN PATH and the pinned port, never the
+img-tag beacon — the beacon fires only in the replay browser, and the
+listener needs only the token path. The rendered output keeps the contract's
+pinned text (contract wins for rendered output). The test pins the SAME tie
+through the launcher's own pinned tokens (port, token path, and the two
+pinned /tmp file names — all derived from the beacon single source, so
+port/token drift across the import boundary is still caught, plus the pinned
+abbreviated BEACON_TOKEN equality across modules). A11 (test suite) PASS.
+
+================================================================================
+A2 (full suite)
+================================================================================
+$ python -m pytest -q
+........................................................................ [ 33%]
+........................................................................ [ 66%]
+........................................................................ [ 99%]
+.                                                                        [100%]
+217 passed in 496.92s (0:08:16)
+(204 pre-A19 baseline + 13 new A19 tests; includes the A17 C1–C4 pins with
+the ONE documented test_s17.py:785 update — Adjudication 10 — and the A18
+pins.) A2 PASS.
+
+================================================================================
+A3 (THE marquee — executable as printed)
+================================================================================
+A3.1
+$ python -m cve_hunter assess vulntarget
+(exit 0) stdout line:
+ASSESS vulntarget: findings=15 (found=15 n/a=0) requests=91 config=ok; injection=4 injection finding(s) in 25 probes lfi=1 lfi finding(s) in 9 probes ssrf=1 ssrf finding(s) in 4 probes oredir=1 oredirect finding(s) in 7 probes json=ran (endpoints=4 candidates=8 probes=34 findings=2) auth=plain
+Pinned A18 baseline lines present (zero new probes):
+  injection=4 injection finding(s) in 25 probes
+  json=ran (endpoints=4 candidates=8 probes=34 findings=2)
+
+A3.2
+$ python -m cve_hunter bounty vulntarget --check xss-login.php-password
+(exit 0) stdout:
+BOUNTY vulntarget: check=xss-login.php-password severity=High md=vulntarget_bounty_xss-login.php-password.md html=vulntarget_bounty_xss-login.php-password.html
+$ grep -c '### 3\.5 EXECUTION REPLAY (live browser)' reports/2026-11-29/vulntarget_bounty_xss-login.php-password.md
+1
+
+A3.3
+$ sed -n '/^### 3\.5 EXECUTION REPLAY (live browser)/,/^## 4\./p' reports/2026-11-29/vulntarget_bounty_xss-login.php-password.md | sed -n '/^```bash$/,/^```$/p' | sed '1d;$d' > /tmp/a19_xss_replay.sh
+(extracted 47 lines)
+$ bash -n /tmp/a19_xss_replay.sh
+(exit 0)
+$ bash /tmp/a19_xss_replay.sh
+listener on 127.0.0.1:18199 (token path /vh-xssbeacon_6d4e2a)
+GET /vh-xssbeacon_6d4e2a Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36
+GET /vh-xssbeacon_6d4e2a Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36
+(exit 0)
+$ grep -c '^GET /vh-xssbeacon_6d4e2a' /tmp/vh_xssbeacon_6d4e2a_hits
+2
+
+A3.4
+$ python -m cve_hunter bounty vulntarget --check jsonxss-api-comment-body
+(exit 0)
+$ grep -c '### 3\.6 EXECUTION REPLAY (live browser)' reports/2026-11-29/vulntarget_bounty_jsonxss-api-comment-body.md
+1
+$ sed -n '/^### 3\.6 EXECUTION REPLAY (live browser)/,/^## 4\./p' reports/2026-11-29/vulntarget_bounty_jsonxss-api-comment-body.md | sed -n '/^```bash$/,/^```$/p' | sed '1d;$d' > /tmp/a19_jxss_replay.sh
+$ bash -n /tmp/a19_jxss_replay.sh
+(exit 0)
+$ bash /tmp/a19_jxss_replay.sh
+listener on 127.0.0.1:18199 (token path /vh-xssbeacon_6d4e2a)
+200
+GET /vh-xssbeacon_6d4e2a Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36
+(exit 0) — store step printed 200 (pinned expected output)
+$ grep -c '^GET /vh-xssbeacon_6d4e2a' /tmp/vh_xssbeacon_6d4e2a_hits
+1
+A3 PASS (xss: 2 hits, UA HeadlessChrome/158.0.0.0; jsonxss: 1 hit — each
+matches the contract's verified-run expectations).
+
+================================================================================
+A4 (determinism)
+================================================================================
+RUN 1 copies: /tmp/a19_x1.md, /tmp/a19_j1.md (the A3.2/A3.4 renders).
+RUN 2: both bounty renders re-run (exit 0); copies /tmp/a19_x2.md,
+/tmp/a19_j2.md.
+$ grep -v '^_Report generated' /tmp/a19_x1.md > /tmp/a19_x1.s
+$ grep -v '^_Report generated' /tmp/a19_x2.md > /tmp/a19_x2.s
+$ diff /tmp/a19_x1.s /tmp/a19_x2.s
+(nothing)  (exit 0)
+$ grep -v '^_Report generated' /tmp/a19_j1.md > /tmp/a19_j1.s
+$ grep -v '^_Report generated' /tmp/a19_j2.md > /tmp/a19_j2.s
+$ diff /tmp/a19_j1.s /tmp/a19_j2.s
+(nothing)  (exit 0)
+A4 PASS.
+
+================================================================================
+A5 (zero-FP control)
+================================================================================
+A5(a) fresh-store precondition (s18 A9 reset protocol)
+$ kill $(ss -ltnp | grep ':8091 ' | grep -oP 'pid=\K[0-9]+')   # pid=3015295 (pre-A9 restart: pid=2952449)
+$ cd /home/alexheiz/.hermes-fresh/cache/scratch/vuln_target && VULN_PORT=8091 python3 vuln_target.py   # restarted (nohup, background)
+$ curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8091/
+200
+$ curl -s http://127.0.0.1:8091/api/comment/view | grep -c 'div class="comment"'
+0
+
+A5(b) SAFE control block (extracted VERBATIM from the contract, lines 337–371)
+$ sed -n '337,371p' contracts/s19.md > /tmp/a19_safe_replay.sh   # 35 lines
+$ bash -n /tmp/a19_safe_replay.sh
+(exit 0)
+$ bash /tmp/a19_safe_replay.sh
+listener on 127.0.0.1:18199 (token path /vh-xssbeacon_6d4e2a)
+200
+OK: ZERO hits (beacon inert)
+(final line exactly `OK: ZERO hits (beacon inert)`; exit 0)
+$ grep -c '<img src=x onerror=' /tmp/vh_xssbeacon_safe_dom.html
+0
+
+A5(c) additive-scope control on rendered reports
+$ python -m cve_hunter assess vulntarget-auth --idor
+(exit 0) stdout line:
+ASSESS vulntarget-auth: findings=18 (found=18 n/a=0) requests=92 config=ok; injection=6 injection finding(s) in 24 probes lfi=1 lfi finding(s) in 9 probes ssrf=1 ssrf finding(s) in 4 probes oredir=1 oredirect finding(s) in 7 probes json=ran (endpoints=4 candidates=8 probes=34 findings=2) auth=ok (2 profiles) idor=1 idor finding(s) in 2 requests over 1 refs
+Rendered: sqli-admin.php-name, lfi-view.php-page, ssrf-fetch.php-url,
+idor-invoices (vulntarget-auth); oredirect-redirect.php-url (stored id
+oredir-redirect.php-url), jsonsqli-api-login-user (vulntarget) — all exit 0.
+grep -c 'EXECUTION REPLAY' on each .md AND .html (all print 0):
+  vulntarget-auth_bounty_sqli-admin.php-name.md:0  .html:0
+  vulntarget-auth_bounty_lfi-view.php-page.md:0    .html:0
+  vulntarget-auth_bounty_ssrf-fetch.php-url.md:0   .html:0
+  vulntarget-auth_bounty_idor-invoices.md:0        .html:0
+  vulntarget_bounty_oredir-redirect.php-url.md:0   .html:0
+  vulntarget_bounty_jsonsqli-api-login-user.md:0   .html:0
+
+A5(d) escaped-XSS branch: proven by the A1 test (v)/(vi) pins (no live
+escaped target): the escaped render carries `ESCAPING CHECK: escaped` and
+zero `EXECUTION REPLAY` tokens (test_d3_gate_closed_zero_tokens + the escaped
+branch of test_d1_unescaped_branch_two_line_tail_and_literal).
+A5 PASS.
+
+================================================================================
+A6 (new-wording pins, exact)
+================================================================================
+RD=reports/2026-11-29
+xss .md (vulntarget_bounty_xss-login.php-password.md):
+  grep -Fc '### 3.5 EXECUTION REPLAY (live browser)'                 = 1
+  grep -Fc 'EXECUTION REPLAY PAYLOAD: '                              = 1
+  grep -Fc 'replay in section 3.5'                                   = 1
+  grep -Fc 'http://127.0.0.1:18199/vh-xssbeacon_6d4e2a'             = 2   (>= 2)
+  grep -Fc '<full byte-exact D1 line>'                               = 1
+jsonxss .md (vulntarget_bounty_jsonxss-api-comment-body.md):
+  grep -Fc '### 3.6 EXECUTION REPLAY (live browser)'                 = 1
+  grep -Fc 'EXECUTION REPLAY PAYLOAD: '                              = 1
+  grep -Fc 'replay in section 3.6'                                   = 1
+  grep -Fc 'http://127.0.0.1:18199/vh-xssbeacon_6d4e2a'             = 2   (>= 2)
+  grep -Fc '<full byte-exact D2 line>'                               = 1
+sqli-admin .md (vulntarget-auth_bounty_sqli-admin.php-name.md):
+  grep -Fc 'business case: SQLi on the privileged members table = full credential/PII exposure across all accounts; the technical base with PR:L is HIGH 8.8' = 1
+  grep -Fc 'Scanner rating: CRITICAL'                                = 1
+  grep -Fc '(A14 batch rating'                                       = 1
+A6 PASS.
+
+================================================================================
+A7 (hygiene sweep — over the fresh rendered set: xss, jsonxss, sqli-admin,
+    lfi, ssrf, oredirect, jsonsqli, idor)
+================================================================================
+$ grep -rn 'HTTP/1.1 ?' reports/2026-11-29/*.md | wc -l
+0
+grep -c 'CVSS 0.0' = 0 for each of the eight .md files.
+Each of the eight .md files: exactly one '- **Target:**' line and one
+'- **Date:**' line (grep -c = 1 for each).
+$ grep -c '```' vulntarget_bounty_xss-login.php-password.html
+0
+$ grep -c '```' vulntarget_bounty_jsonxss-api-comment-body.html
+0
+$ grep -c '0\.0\.0\.0' <xss .md>
+0
+$ grep -c '0\.0\.0\.0' <jsonxss .md>
+0
+$ grep -oE '127\.0\.0\.1:[0-9]+' <xss .md> | sort -u
+127.0.0.1:18199
+127.0.0.1:8091
+$ grep -oE '127\.0\.0\.1:[0-9]+' <jsonxss .md> | sort -u
+127.0.0.1:18199
+127.0.0.1:8091
+(exactly those two in both .md files)
+A7 PASS.
+
+================================================================================
+A8 (budget pins + zero new probes)
+================================================================================
+$ python -c "from cve_hunter import injection, jsonapi; assert injection.MAX_PROBES == 24 and jsonapi.MAX_PROBES == 34; print('budget pins OK')"
+budget pins OK
+A3.1 assess stdout carries both A18 baseline lines byte-equal (quoted in A3.1
+above): zero new detection-time probes (D1/D2 append static text).
+A1 test (ii) asserts zero beacon-token traffic in the detection request log.
+A8 PASS.
+
+================================================================================
+A9 (determinism re-run, fresh store)
+================================================================================
+A9(a) restart 8091 by the s18 A9 protocol:
+$ kill $(ss -ltnp | grep ':8091 ' | grep -oP 'pid=\K[0-9]+')   # pid=3015295
+$ cd /home/alexheiz/.hermes-fresh/cache/scratch/vuln_target && VULN_PORT=8091 python3 vuln_target.py
+$ curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8091/
+200
+$ curl -s http://127.0.0.1:8091/api/comment/view | grep -o 'div class="comment"' | wc -l
+0
+A9(b) assess + renders:
+$ python -m cve_hunter assess vulntarget      (exit 0; both A18 baseline
+  lines present — 'injection=4 injection finding(s) in 25 probes' and
+  'json=ran (endpoints=4 candidates=8 probes=34 findings=2)')
+RUN 1 copies /tmp/a19_a9x1.md, /tmp/a19_a9j1.md; RUN 2 re-renders both
+(exit 0) → /tmp/a19_a9x2.md, /tmp/a19_a9j2.md.
+$ grep -v '^_Report generated' /tmp/a19_a9x1.md > /tmp/a19_a9x1.s
+$ grep -v '^_Report generated' /tmp/a19_a9x2.md > /tmp/a19_a9x2.s
+$ diff /tmp/a19_a9x1.s /tmp/a19_a9x2.s
+(nothing)  (exit 0)
+$ grep -v '^_Report generated' /tmp/a19_a9j1.md > /tmp/a19_a9j1.s
+$ grep -v '^_Report generated' /tmp/a19_a9j2.md > /tmp/a19_a9j2.s
+$ diff /tmp/a19_a9j1.s /tmp/a19_a9j2.s
+(nothing)  (exit 0)
+A9(c) BOTH A3 replay blocks against the FRESH store:
+$ bash /tmp/a19_xss_replay.sh
+listener on 127.0.0.1:18199 (token path /vh-xssbeacon_6d4e2a)
+GET /vh-xssbeacon_6d4e2a Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36
+GET /vh-xssbeacon_6d4e2a Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36
+$ grep -c '^GET /vh-xssbeacon_6d4e2a' /tmp/vh_xssbeacon_6d4e2a_hits
+2    (>= 1)
+$ bash /tmp/a19_jxss_replay.sh
+listener on 127.0.0.1:18199 (token path /vh-xssbeacon_6d4e2a)
+200
+GET /vh-xssbeacon_6d4e2a Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36
+$ grep -c '^GET /vh-xssbeacon_6d4e2a' /tmp/vh_xssbeacon_6d4e2a_hits
+1    (>= 1)
+A9 PASS.
+
+================================================================================
+A10 (credential/secret hygiene + loopback-only)
+================================================================================
+$ grep -cE 'alice123|bob123|admin123' data/hunter.db reports/2026-11-29/*.md reports/2026-11-29/*.html
+data/hunter.db:0
+reports/2026-11-29/vulntarget-auth_bounty_idor-invoices.md:0
+reports/2026-11-29/vulntarget-auth_bounty_jsonsqli-api-login-user.md:0
+reports/2026-11-29/vulntarget-auth_bounty_jsonxss-api-comment-body.md:0
+reports/2026-11-29/vulntarget-auth_bounty_lfi-view.php-page.md:0
+reports/2026-11-29/vulntarget-auth_bounty_oredir-redirect.php-url.md:0
+reports/2026-11-29/vulntarget-auth_bounty_sqli-admin.php-name.md:0
+reports/2026-11-29/vulntarget-auth_bounty_ssrf-fetch.php-url.md:0
+reports/2026-11-29/vulntarget_bounty_jsonsqli-api-login-user.md:0
+reports/2026-11-29/vulntarget_bounty_jsonxss-api-comment-body.md:0
+reports/2026-11-29/vulntarget_bounty_oredir-redirect.php-url.md:0
+reports/2026-11-29/vulntarget_bounty_xss-login.php-password.md:0
+reports/2026-11-29/vulntarget-auth_bounty_idor-invoices.html:0
+reports/2026-11-29/vulntarget-auth_bounty_jsonsqli-api-login-user.html:0
+reports/2026-11-29/vulntarget-auth_bounty_jsonxss-api-comment-body.html:0
+reports/2026-11-29/vulntarget-auth_bounty_lfi-view.php-page.html:0
+reports/2026-11-29/vulntarget-auth_bounty_oredir-redirect.php-url.html:0
+reports/2026-11-29/vulntarget-auth_bounty_sqli-admin.php-name.html:0
+reports/2026-11-29/vulntarget-auth_bounty_ssrf-fetch.php-url.html:0
+reports/2026-11-29/vulntarget_bounty_jsonsqli-api-login-user.html:0
+reports/2026-11-29/vulntarget_bounty_jsonxss-api-comment-body.html:0
+reports/2026-11-29/vulntarget_bounty_oredir-redirect.php-url.html:0
+reports/2026-11-29/vulntarget_bounty_xss-login.php-password.html:0
+(all counts 0; grep exit 1 = zero matches)
+Launcher binds only ('127.0.0.1',18199) / ('127.0.0.1',0) — the A7
+`0.0.0.0` pin prints 0 in both replay .md files; the token
+vh_xssbeacon_6d4e2a is a non-secret canary; the form field carries
+`victim`/the beacon only. A10 PASS.
+
+================================================================================
+A11 (prior pins intact — NO unfreezing in A19)
+================================================================================
+$ python -m pytest -q  →  217 passed in 496.92s (A2 above; green)
+Targeted greps on the fresh renders (all = 1 unless noted):
+  sqli-admin .md: 'HIGH — CVSS 8.8' = 1; 'CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H' = 1;
+    head -1 = '# [CRITICAL] SQL injection detected on parameter 'name' — http://127.0.0.1:8092/';
+    grep -c 'Scanner rating:' = 1
+  xss .md: 'HIGH — CVSS 8.2' = 1; 'ESCAPING CHECK: unescaped-verbatim (execution-capable) — demonstrated' = 1
+  jsonxss .md: 'HIGH — CVSS 8.2' = 1; 'RENDERING CONTEXT:' = 1; '<i id="cvehunter-xss-render-4b9d1f">' = 1
+  jsonsqli .md: 'CRITICAL — CVSS 9.1' = 1
+  lfi .md: 'HIGH — CVSS 8.2' = 1; 'root:x:0:0' = 1
+  ssrf .md: 'HIGH — CVSS 8.2' = 1; 'CANARY HIT:' = 2; '### 3.6 SELF-CONTAINED REPLAY (canary)' = 1 (A17 C3 block unchanged)
+  oredirect .md: '6.1' = 1
+  idor .md: '8.1' = 2; 'Severity rationale:' = 1 (the A17 C4 line byte-identical — the D4 clause does NOT reach it)
+A11 PASS.
+
+================================================================================
+A12 (scope)
+================================================================================
+pre-A19 HEAD: 23c0d677bdb34545fc610aa82afc1f7f98834314
+Pre-commit `git status --short` (quoted in A0 above) shows exactly:
+  M cve_hunter/bounty.py
+  M cve_hunter/injection.py
+  M cve_hunter/jsonapi.py
+  M tests/test_s17.py
+  ?? contracts/s19.md
+  ?? tasks/a19-generator-brief.md
+  ?? tasks/plan-a19-xss-execution.md
+  ?? tests/test_s19.py
+plus reports/qa/a19_accept.log (this file; untracked, added by the commit).
+NO other file. `git diff -U0 tests/test_s17.py` shows changes ONLY in
+test_c2_live_verbatim_branch_on_8091_shape (the `endswith` tail updated to
+the D1 two-line tail — Adjudication 10):
+  @@ -784,0 +785,3 @@   + A19 comment (3 lines)
+  @@ -786,2 +789,2 @@   - "ESCAPING CHECK: unescaped-verbatim (execution-capable) — "
+                           - "demonstrated")
+                           + injection.ESCAPING_VERBATIM_LINE + "\n"
+                           + injection.XSS_EXEC_REPLAY_LINE)
+Final commit (message per the contract Commit rule, verbatim):
+  A19: XSS live-execution proof (EXECUTION REPLAY browser-beacon sections for
+  xss-login + jsonxss), sqli-admin business rating clause (additive — A17 C1
+  pins preserved, zero unfreeze)
+Committed file list (git diff --name-only 23c0d677..HEAD), exactly the A12
+fence:
+  cve_hunter/bounty.py
+  cve_hunter/injection.py
+  cve_hunter/jsonapi.py
+  contracts/s19.md
+  reports/qa/a19_accept.log
+  tasks/a19-generator-brief.md
+  tasks/plan-a19-xss-execution.md
+  tests/test_s17.py
+  tests/test_s19.py
+Post-commit verification: `git status --short` empty (reports/2026-11-29/
+is gitignored per `reports/[0-9]*/` — generated artifacts, never in git
+status); targets 8091/8092/8093 left up; port 18199 left free; no beacon
+listener running. A12 PASS.

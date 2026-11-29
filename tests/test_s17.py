@@ -782,9 +782,12 @@ def test_c2_live_verbatim_branch_on_8091_shape(home, target):
     requests, findings, note = injection.run_injection(site, session=None)
     xss = [f for f in findings if f["check_id"] == "xss-login.php-password"]
     assert len(xss) == 1
+    # A19 (Adjudication 10 — the ONE authorized frozen-test update): D1
+    # appends the pinned EXECUTION REPLAY line AFTER the ESCAPING line
+    # by construction, so the stored tail is the two-line tail.
     assert xss[0]["evidence"].endswith(
-        "ESCAPING CHECK: unescaped-verbatim (execution-capable) — "
-        "demonstrated")
+        injection.ESCAPING_VERBATIM_LINE + "\n"
+        + injection.XSS_EXEC_REPLAY_LINE)
     # _detect_xss unchanged: exactly 1 probe (test_s13.py:211-212 pin)
     f1, n1 = injection._detect_xss(
         {"url": target + "login.php", "method": "POST", "param": "password"},
