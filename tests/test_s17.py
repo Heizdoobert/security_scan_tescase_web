@@ -788,6 +788,9 @@ def test_c2_live_verbatim_branch_on_8091_shape(home, target):
     assert xss[0]["evidence"].endswith(
         injection.ESCAPING_VERBATIM_LINE + "\n"
         + injection.XSS_TAG_REFLECTION_LINE + "\n"
+        + "TAG REFLECTION BODY: <html><body><h1>Welcome, </h1>"
+          "<p>using password: cvehunter_xss_html_7c2d4e<b>x</b></p>"
+          "</body></html>" + "\n"
         + injection.XSS_EXEC_REPLAY_LINE)
     # _detect_xss unchanged: exactly 1 probe (test_s13.py:211-212 pin)
     f1, n1 = injection._detect_xss(

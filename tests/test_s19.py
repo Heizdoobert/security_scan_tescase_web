@@ -260,7 +260,10 @@ def test_d1_unescaped_branch_two_line_tail_and_literal(home, monkeypatch):
         assert len(xss) == 1
         # the EXACT three-line tail (A1(i) → A20)
         assert xss[0]["evidence"].endswith(
-            ESCAPING_VERBATIM + "\n" + TAG_REFLECTION + "\n" + D1_LINE)
+            ESCAPING_VERBATIM + "\n" + TAG_REFLECTION + "\n"
+            + "TAG REFLECTION BODY: <html><body>Welcome,  "
+              "<div>cvehunter_xss_html_7c2d4e<b>x</b></div>"
+              "</body></html>" + "\n" + D1_LINE)
         # the line equals the byte-exact pinned literal (hardcoded)
         assert D1_LINE in xss[0]["evidence"]
         # and the constant equals the same hardcoded literal

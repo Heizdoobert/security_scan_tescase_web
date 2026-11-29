@@ -308,7 +308,10 @@ def test_d2_stored_evidence_three_line_tail_and_controls(home):
         assert len(xss) == 1
         # the EXACT three-line tail (the A20 order)
         assert xss[0]["evidence"].endswith(
-            ESCAPING_VERBATIM + "\n" + TAG_REFLECTION + "\n" + D1_LINE)
+            ESCAPING_VERBATIM + "\n" + TAG_REFLECTION + "\n"
+            + "TAG REFLECTION BODY: <html><body>Welcome,  "
+              "<div>cvehunter_xss_html_7c2d4e<b>x</b></div>"
+              "</body></html>" + "\n" + D1_LINE)
         # the line equals the byte-exact pinned literal (hardcoded)
         assert TAG_REFLECTION in xss[0]["evidence"]
         assert injection.XSS_TAG_REFLECTION_LINE == TAG_REFLECTION

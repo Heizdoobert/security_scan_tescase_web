@@ -162,6 +162,11 @@ def build_parser() -> _Parser:
     sp_bounty.add_argument("--check", default=None,
                            help="specific check_id (default: highest-severity injection finding)")
 
+    sub.add_parser(
+        "summary",
+        help="write the engagement-level executive summary: "
+             "ASSESSMENT_SUMMARY.md + .html (A21 D4)")
+
     up = sub.add_parser("audit", help="print audit_log rows (newest first)")
     up.add_argument("--last", type=int, default=20, help="max rows (default 20)")
 
@@ -617,6 +622,20 @@ def cmd_bounty(args: argparse.Namespace) -> int:
     return bounty.run_bounty(site, check_id=getattr(args, "check", None))
 
 
+def cmd_summary(args: argparse.Namespace) -> int:
+    """``summary`` (A21 D4): the engagement-level executive summary — a
+    VIEW OVER THE DELIVERED PACKAGE (parsed from the rendered day
+    directory; zero store reads, zero re-derivation — ADJ-11).
+
+    Exit 0 written (``ASSESSMENT_SUMMARY.md`` + ``.html`` + exactly ONE
+    ``action='summary'`` audit row), 1 no finding reports in the day dir.
+    No tracebacks (F15).
+    """
+    from . import bounty
+
+    return bounty.run_summary()
+
+
 # ------------------------------------------------------------------- S10: init / scan / scan-all / digest
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -725,6 +744,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_proreport(args)
         if args.command == "bounty":
             return cmd_bounty(args)
+        if args.command == "summary":
+            return cmd_summary(args)
         if args.command == "audit":
             return cmd_audit(args)
         if args.command == "init":
@@ -744,3 +765,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except Exception as e:  # spec F15: never leak a traceback to the user
         _fail(f"internal error: {type(e).__name__}: {e}")
+
+
+if __name__ == "__main__":
+    # s21 D4 entry pin: `python -m cve_hunter.cli summary` must execute
+    # (mirrors cve_hunter/__main__.py for the package entry).
+    sys.exit(main())

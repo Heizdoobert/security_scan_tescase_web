@@ -59,7 +59,7 @@ def _parse_poc(evidence: str) -> dict:
     ev = evidence or ""
     out = {"method": "", "url": "", "body": "", "cookie": "", "status": "",
            "resp_body": "", "detection": "", "escaping": "", "replay": "",
-           "tag_reflection": ""}
+           "tag_reflection": "", "reflection_body": ""}
     m = re.search(r"^REQUEST: (\S+) (\S+)", ev, re.M)
     if m:
         out["method"], out["url"] = m.group(1).upper(), m.group(2)
@@ -114,6 +114,13 @@ def _parse_poc(evidence: str) -> dict:
     m = re.search(r"^TAG REFLECTION: (.*)$", ev, re.M)
     if m:
         out["tag_reflection"] = m.group(1).strip()
+    # A21 D2: the stored TAG REFLECTION BODY line (appended only on the
+    # unescaped-verbatim branch at detection time) — rendered as its own
+    # line (md) / ESCAPED paragraph (html) between the TAG REFLECTION and
+    # the EXECUTION REPLAY PAYLOAD lines (the A21 four-line order).
+    m = re.search(r"^TAG REFLECTION BODY: (.*)$", ev, re.M)
+    if m:
+        out["reflection_body"] = m.group(1).strip()
     return out
 
 
@@ -743,6 +750,51 @@ _CHECK_ID_ALIASES = {
     "oredirect-redirect.php-url": "oredir-redirect.php-url",
 }
 
+#: A21 D5 (+D6): the pinned twin set (BYTE-EXACT — ADJ-2). The merge fires ONLY
+#: for these ids AND ONLY when >= 2 distinct sites carry a renderable 'found'
+#: finding for the id. Every other check_id renders single-instance,
+#: byte-identical to A20 — including xss-login (present on both sites in the
+#: store but NOT in the gate: D6 requests only sqli-login as a merged twin;
+#: xss-login keeps the 8091 single-file delivery model — ADJ-2). D6 extends the
+#: 5-tuple by adding sqli-login.php-password (the 9.8 twin, representative id;
+#: the sqli-login.php-user-name parameter is noted inside the merged file, not
+#: rendered as its own report).
+_MERGED_TWIN_CHECK_IDS = (
+    "jsonsqli-api-login-user",
+    "jsonxss-api-comment-body",
+    "lfi-view.php-page",
+    "ssrf-fetch.php-url",
+    "oredir-redirect.php-url",
+    "sqli-login.php-password",
+)
+
+#: A21 D3: professional assessment identity (BYTE-EXACT — A6 needles).
+#: Honest: automated, detection-only; replay blocks are operator-run.
+#: The ungrounded "verified by human review" claim is DROPPED.
+IDENTITY_PREPARED_BY = ("CVE Hunter — automated, detection-only security "
+                        "assessment (no manual exploitation)")
+IDENTITY_ENGAGEMENT = ("authorized assessment of the declared in-scope "
+                       "targets; detection-only, non-destructive, bounded "
+                       "probes; each finding ships a self-contained replay "
+                       "block for operator verification")
+IDENTITY_ASSESSOR = ("CVE Hunter — automated scanner (detection-only, "
+                     "non-destructive); replay blocks are self-contained "
+                     "and operator-run")
+IDENTITY_FOOTER = ("by CVE Hunter — automated, detection-only assessment; "
+                   "replay blocks are self-contained and operator-run.")
+
+#: A21 D1: the pinned ssrf §3.3 pointer paragraph (BYTE-EXACT — A6 needle).
+#: For ``category == "ssrf"`` findings ONLY, §3.3 no longer prints the curl
+#: to the detection-time canary (the canary port is ephemeral — closed long
+#: after detection; as-printed it hits a dead port). The §3.2/§3.5/§3.6
+#: blocks stay byte-identical (the §3.2/§3.5 18099 captures are the
+#: captured request — correct as history).
+_SSRF_33_POINTER = (
+    "The detection-time canary is ephemeral and closed by now — a replay "
+    "curl to it would hit a dead port. The replayable proof is the "
+    "SELF-CONTAINED REPLAY in section 3.6 below, which spins up its own "
+    "one-shot canary on a free port: run that block EXACTLY AS PRINTED.")
+
 
 def _pick(site_name: str, check_id: str | None) -> dict | None:
     """The top (or a named) injection finding of the site's current batch.
@@ -1184,13 +1236,11 @@ _EXEC_HIT_EXPECTED = (
     "GET /vh-xssbeacon_6d4e2a <User-Agent of the headless browser>")
 
 
-def _exec_replay_md(num: str, block: str) -> list[str]:
-    """A19 D3: the EXECUTION REPLAY section lines (md) — the pinned
-    prose + the bash block (fenced) + the expected-hit fence."""
+def _exec_replay_md_content(block: str) -> list[str]:
+    """A21 D5: the EXECUTION REPLAY block content (md lines) for ONE
+    instance — the pinned prose + the bash block (fenced) + the
+    expected-hit fence."""
     return [
-        "",
-        f"### {num} EXECUTION REPLAY (live browser)",
-        "",
         _EXEC_REPLAY_PROSE_1,
         "",
         _EXEC_REPLAY_PROSE_2,
@@ -1207,19 +1257,33 @@ def _exec_replay_md(num: str, block: str) -> list[str]:
     ]
 
 
-def _exec_replay_html(num: str, block: str) -> str:
-    """A19 D3: the EXECUTION REPLAY section (html twin) — ZERO literal
-    triple-backticks; the block and the expected-hit line are ESCAPED
-    (``_e``) — no raw ``<img src=x onerror=`` tag anywhere in the
-    .html (the report must not carry a live-executable snippet)."""
+def _exec_replay_md(num: str, block: str) -> list[str]:
+    """A19 D3: the EXECUTION REPLAY section lines (md) — the pinned
+    prose + the bash block (fenced) + the expected-hit fence."""
+    return ["", f"### {num} EXECUTION REPLAY (live browser)", ""] \
+        + _exec_replay_md_content(block)
+
+
+def _exec_replay_html_content(block: str) -> str:
+    """A21 D5: the EXECUTION REPLAY block content (html) for ONE instance —
+    ESCAPED (``_e``) — no raw ``<img src=x onerror=`` tag anywhere (the
+    report must not carry a live-executable snippet)."""
     return (
-        f"<h3>{num} EXECUTION REPLAY (live browser)</h3>"
         "<p>" + _e(_EXEC_REPLAY_PROSE_1) + "</p>"
         "<p>" + _e(_EXEC_REPLAY_PROSE_2) + "</p>"
         "<pre>" + _e(block) + "</pre>"
         "<p>" + _e(_EXEC_HIT_PROSE) + "</p>"
         "<pre>" + _e(_EXEC_HIT_EXPECTED) + "</pre>"
     )
+
+
+def _exec_replay_html(num: str, block: str) -> str:
+    """A19 D3: the EXECUTION REPLAY section (html twin) — ZERO literal
+    triple-backticks; the block and the expected-hit line are ESCAPED
+    (``_e``) — no raw ``<img src=x onerror=`` tag anywhere in the
+    .html (the report must not carry a live-executable snippet)."""
+    return (f"<h3>{num} EXECUTION REPLAY (live browser)</h3>"
+            + _exec_replay_html_content(block))
 
 
 def _ssrf_replay(f: dict, poc: dict) -> dict:
@@ -1257,6 +1321,68 @@ def _ssrf_replay(f: dict, poc: dict) -> dict:
     )
     return {"launcher": _SSRAF_LAUNCHER_CMD, "replay": replay,
             "expected": "CANARY HIT: " + m.group(1)}
+
+
+def _ssrf_36_md_content(f: dict, poc: dict) -> list[str] | None:
+    """A21 D5: the SELF-CONTAINED REPLAY block content (md lines) for ONE
+    SSRF instance — the FROZEN A18 C3 block, byte-identical inside. ``None``
+    when the finding carries no canary context (renderer skips)."""
+    sr = _ssrf_replay(f, poc)
+    if not sr:
+        return None
+    return [
+        "The canary is a scanner-side loopback one-shot listener. "
+        "The launcher runs as a BACKGROUND job: it binds 127.0.0.1 "
+        "on a free port, writes the chosen free port to "
+        + _SSRAF_PORT_FILE + " IMMEDIATELY (flushed before serving), "
+        "serves the pinned token on /vh-ssrf-canary, and closes "
+        "after 1 hit or 15 s. Run the block below EXACTLY AS "
+        "PRINTED (bounded wait until the port file is non-empty, "
+        "then PORT=$(cat ...), then the curl to the endpoint with "
+        "the canary URL):",
+        "",
+        # A18 D3 (H2): the pinned canary-wording sentence — the
+        # detection canary (2.5 s) and the replay canary (15 s)
+        # are distinct; the report never conflates their lifetimes.
+        "Note: the detection canary lived 2.5 s (1 hit); the "
+        "self-contained replay canary below lives 15 s (1 hit).",
+        "",
+        "```bash",
+        *sr["replay"].splitlines(),
+        "```",
+        "",
+        "Expected canary hit line:",
+        "",
+        "```text",
+        sr["expected"],
+        "```",
+    ]
+
+
+def _ssrf_36_html_content(f: dict, poc: dict) -> str:
+    """A21 D5: the SELF-CONTAINED REPLAY block content (html) for ONE SSRF
+    instance — the FROZEN A18 C3 block, ESCAPED, ZERO literal ```` ```
+    fences. ``""`` when the finding carries no canary context."""
+    sr = _ssrf_replay(f, poc)
+    if not sr:
+        return ""
+    return (
+        "<p>The canary is a scanner-side loopback one-shot "
+        "listener. The launcher runs as a BACKGROUND job: it "
+        "binds 127.0.0.1 on a free port, writes the chosen free "
+        "port to " + _e(_SSRAF_PORT_FILE) + " IMMEDIATELY "
+        "(flushed before serving), serves the pinned token on "
+        "/vh-ssrf-canary, and closes after 1 hit or 15 s. Run "
+        "the block below EXACTLY AS PRINTED (bounded wait until "
+        "the port file is non-empty, then PORT=$(cat ...), then "
+        "the curl to the endpoint with the canary URL).</p>"
+        # A18 D3 (H2): the pinned canary-wording sentence.
+        "<p>Note: the detection canary lived 2.5 s (1 hit); the "
+        "self-contained replay canary below lives 15 s (1 hit).</p>"
+        "<pre>" + _e(sr["replay"]) + "</pre>"
+        "<p>Expected canary hit line:</p>"
+        "<pre>" + _e(sr["expected"]) + "</pre>"
+    )
 
 
 def _poc_http_block(poc: dict) -> str:
@@ -1318,14 +1444,14 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
         "",
         f"- **Target:** {site.get('url')}",
         f"- **Date:** {day}",
-        "- **Reporter:** CVE Hunter (automated detection-only scan) — verified by human review",
+        f"- **Prepared by:** {IDENTITY_PREPARED_BY}",
+        f"- **Engagement:** {IDENTITY_ENGAGEMENT}",
         "- **Status:** Verified — server response confirms the behaviour",
         "- **Classification:** CONFIDENTIAL — prepared for program triage",
         "",
         "## Scope & Assets",
         "",
-        "- **Assessor:** CVE Hunter (automated, detection-only scan) — "
-        "PoC verified by human review",
+        f"- **Assessor:** {IDENTITY_ASSESSOR}",
         f"- **In-scope assets:** {claims['scope']}",
         method_line,
         "",
@@ -1371,39 +1497,13 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
     # SSRF category only — the A16 SSRF needles stay present unchanged).
     # R1 BUG-2: one EXECUTABLE-AS-PRINTED bash block — background
     # launcher, bounded wait on the port file, PORT=$(cat ...), curl.
+    # A21 D5: the block content is the shared per-instance builder
+    # (_ssrf_36_md_content) — the FROZEN A18 C3 block, byte-identical.
     if (f.get("category") or "") == "ssrf":
-        sr = _ssrf_replay(f, poc)
-        if sr:
-            a16_section += [
-                "",
-                "### 3.6 SELF-CONTAINED REPLAY (canary)",
-                "",
-                "The canary is a scanner-side loopback one-shot listener. "
-                "The launcher runs as a BACKGROUND job: it binds 127.0.0.1 "
-                "on a free port, writes the chosen free port to "
-                + _SSRAF_PORT_FILE + " IMMEDIATELY (flushed before serving), "
-                "serves the pinned token on /vh-ssrf-canary, and closes "
-                "after 1 hit or 15 s. Run the block below EXACTLY AS "
-                "PRINTED (bounded wait until the port file is non-empty, "
-                "then PORT=$(cat ...), then the curl to the endpoint with "
-                "the canary URL):",
-                "",
-                # A18 D3 (H2): the pinned canary-wording sentence — the
-                # detection canary (2.5 s) and the replay canary (15 s)
-                # are distinct; the report never conflates their lifetimes.
-                "Note: the detection canary lived 2.5 s (1 hit); the "
-                "self-contained replay canary below lives 15 s (1 hit).",
-                "",
-                "```bash",
-                *sr["replay"].splitlines(),
-                "```",
-                "",
-                "Expected canary hit line:",
-                "",
-                "```text",
-                sr["expected"],
-                "```",
-            ]
+        content = _ssrf_36_md_content(f, poc)
+        if content:
+            a16_section += ["", "### 3.6 SELF-CONTAINED REPLAY (canary)",
+                            ""] + content
     # A19 D3 (Phase 4): the JSONXSS EXECUTION REPLAY (live browser)
     # section (additive, jsonxss category only — the A16/A18 jsonxss
     # needles stay present unchanged; appended AFTER the
@@ -1469,18 +1569,25 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
             lines.append(_poc_http_block(poc))
         else:
             lines.append("```")
-        lines += ["```", "", "### 3.3 Replayable curl", "", "```bash",
-                  _curl(poc),
-                  "```", "", "### 3.4 Server response (truncated, verbatim)",
-                  "",
-                  "```http",
-                  # A18 D3 (H1): real captured status, or the explicit
-                  # no-response sentence — never a bare '?'.
-                  _status_line(poc) + "\n",
-                  # A18 D3 (H3, non-duplicative): pinned pointer when the
-                  # body is already rendered verbatim in the 3.5 block.
-                  _resp_body_slot(f, poc),
-                  "```"]
+        # A21 D1: ssrf findings get the pinned pointer paragraph (the
+        # detection-time canary port is dead by now); every other category
+        # keeps the replayable curl BYTE-IDENTICAL (its endpoint is still
+        # live and replayable).
+        if (f.get("category") or "") == "ssrf":
+            curl_block = [_SSRF_33_POINTER]
+        else:
+            curl_block = ["```bash", _curl(poc), "```"]
+        lines += ["```", "", "### 3.3 Replayable curl", ""] + curl_block + [
+            "", "### 3.4 Server response (truncated, verbatim)",
+            "",
+            "```http",
+            # A18 D3 (H1): real captured status, or the explicit
+            # no-response sentence — never a bare '?'.
+            _status_line(poc) + "\n",
+            # A18 D3 (H3, non-duplicative): pinned pointer when the
+            # body is already rendered verbatim in the 3.5 block.
+            _resp_body_slot(f, poc),
+            "```"]
         if poc.get("escaping"):
             # A17 C2 (Phase 4): the stored ESCAPING CHECK line, rendered
             # from the finding's own evidence (additive line only).
@@ -1490,6 +1597,11 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
             # pinned A20 three-line order).
             if poc.get("tag_reflection"):
                 esc.append(f"TAG REFLECTION: {poc['tag_reflection']}")
+            # A21 D2: the stored TAG REFLECTION BODY line — between the
+            # TAG REFLECTION line and the EXECUTION REPLAY PAYLOAD line
+            # (the pinned A21 four-line order — ADJ-5).
+            if poc.get("reflection_body"):
+                esc.append(f"TAG REFLECTION BODY: {poc['reflection_body']}")
             # A19 D3: the stored D1 line — IMMEDIATELY AFTER the
             # ESCAPING CHECK line (consecutive lines; the A6 pin).
             if poc.get("replay"):
@@ -1531,8 +1643,7 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
         "",
         claims["disclosure"],
         "",
-        f"_Report generated {generated} by CVE Hunter — automated, "
-        "detection-only scan with human-verified PoC._",
+        f"_Report generated {generated} {IDENTITY_FOOTER}_",
         "",
     ]
     return "\n".join(lines)
@@ -1581,6 +1692,13 @@ def _poc_section_html(f: dict, sessions: list[dict]) -> str:
             blk = _exec_replay_block(f, poc)
             replay_p = (f"<p>{_e(poc['replay'])}</p>"
                         if poc.get("replay") else "")
+        # A21 D1: ssrf findings get the pinned pointer paragraph (the
+        # detection-time canary port is dead by now); every other category
+        # keeps the replayable curl BYTE-IDENTICAL.
+        if (f.get("category") or "") == "ssrf":
+            curl_html = "<p>" + _e(_SSRF_33_POINTER) + "</p>\n"
+        else:
+            curl_html = "<pre>" + _e(_curl(poc)) + "</pre>\n"
         # The exact A13/A14 markup, byte-for-byte (template-identical): the
         # \n separators match the original _html template lines.
         return (
@@ -1592,7 +1710,7 @@ def _poc_section_html(f: dict, sessions: list[dict]) -> str:
                    f"{poc['body']}" if poc.get("body") else "")
             ) + "</pre>\n"
             "<h3>3.3 Replayable curl</h3>\n"
-            "<pre>" + _e(_curl(poc)) + "</pre>\n"
+            + curl_html +
             "<h3>3.4 Server response (truncated)</h3>\n"
             "<pre>" + _e(_status_line(poc) + "\n")
             + _e(_resp_body_slot(f, poc))
@@ -1605,6 +1723,11 @@ def _poc_section_html(f: dict, sessions: list[dict]) -> str:
             # REPLAY paragraphs (the A20 three-line order).
             + (f"<p>TAG REFLECTION: {_e(poc['tag_reflection'])}</p>"
                if poc.get("tag_reflection") else "")
+            # A21 D2: the stored TAG REFLECTION BODY line — ESCAPED (never a
+            # raw '<b>' tag in the .html), between the TAG REFLECTION and the
+            # REPLAY paragraphs (the A21 four-line order — ADJ-5).
+            + (f"<p>TAG REFLECTION BODY: {_e(poc['reflection_body'])}</p>"
+               if poc.get("reflection_body") else "")
             # A19 D3: the stored D1 line — ESCAPED (never a raw
             # '<img src=x onerror=' tag in the .html), IMMEDIATELY
             # AFTER the ESCAPING CHECK paragraph (xss finding only).
@@ -1709,28 +1832,13 @@ def _html(site: dict, day: str, generated: str, f: dict) -> str:
     # SSRF category only — the A16 SSRF needles stay present unchanged).
     # R1 BUG-2: one EXECUTABLE-AS-PRINTED block — background launcher,
     # bounded wait on the port file, PORT=$(cat ...), curl (never a
-    # literal ``` fence).
+    # literal ``` fence). A21 D5: the block content is the shared
+    # per-instance builder (_ssrf_36_html_content).
     if (f.get("category") or "") == "ssrf":
-        sr = _ssrf_replay(f, poc)
-        if sr:
-            poc_section += (
-                "<h3>3.6 SELF-CONTAINED REPLAY (canary)</h3>"
-                "<p>The canary is a scanner-side loopback one-shot "
-                "listener. The launcher runs as a BACKGROUND job: it "
-                "binds 127.0.0.1 on a free port, writes the chosen free "
-                "port to " + _e(_SSRAF_PORT_FILE) + " IMMEDIATELY "
-                "(flushed before serving), serves the pinned token on "
-                "/vh-ssrf-canary, and closes after 1 hit or 15 s. Run "
-                "the block below EXACTLY AS PRINTED (bounded wait until "
-                "the port file is non-empty, then PORT=$(cat ...), then "
-                "the curl to the endpoint with the canary URL).</p>"
-                # A18 D3 (H2): the pinned canary-wording sentence.
-                "<p>Note: the detection canary lived 2.5 s (1 hit); the "
-                "self-contained replay canary below lives 15 s (1 hit).</p>"
-                "<pre>" + _e(sr["replay"]) + "</pre>"
-                "<p>Expected canary hit line:</p>"
-                "<pre>" + _e(sr["expected"]) + "</pre>"
-            )
+        content = _ssrf_36_html_content(f, poc)
+        if content:
+            poc_section += ("<h3>3.6 SELF-CONTAINED REPLAY (canary)</h3>"
+                            + content)
     h = f"""<!doctype html><html><head><meta charset="utf-8">
 <title>{_e(f.get('title') or 'Vulnerability')}</title>
 <style>
@@ -1754,13 +1862,14 @@ font-size:12px;color:#6b7280}}
 <div class="meta">
 <div><b>Target:</b> {_e(site.get('url'))}</div>
 <div><b>Date:</b> {_e(day)}</div>
-<div><b>Reporter:</b> CVE Hunter (automated, detection-only) — human-verified PoC</div>
+<div><b>Prepared by:</b> {_e(IDENTITY_PREPARED_BY)}</div>
+<div><b>Engagement:</b> {_e(IDENTITY_ENGAGEMENT)}</div>
 <div><b>Status:</b> Verified — server response confirms the behaviour</div>
 <div><b>Classification:</b> CONFIDENTIAL — prepared for program triage</div>
 </div>
 <h2>Scope & Assets</h2>
 <ul>
-<li><b>Assessor:</b> CVE Hunter (automated, detection-only scan) — PoC verified by human review</li>
+<li><b>Assessor:</b> {_e(IDENTITY_ASSESSOR)}</li>
 <li><b>In-scope assets:</b> {_e(claims['scope'])}</li>
 {method_html}
 </ul>
@@ -1787,10 +1896,775 @@ font-size:12px;color:#6b7280}}
 </ul>
 <h2>6. Disclosure Note</h2>
 <p>{_e(claims['disclosure'])}</p>
-<div class="foot">Report generated {_e(generated)} by CVE Hunter — automated,
-detection-only scan with human-verified PoC.</div>
+<div class="foot">Report generated {_e(generated)} {IDENTITY_FOOTER}</div>
 </body></html>"""
     return h
+
+
+def _instance_ctx(site: dict) -> str:
+    """A21 D5: the instance context label — DERIVED, never hardcoded:
+    ``(authenticated context)`` iff the instance's site dict (from
+    ``sites.load_sites()``) carries a non-empty auth profile map; else
+    ``(unauthenticated context)``. Live: ``vulntarget`` -> unauthenticated,
+    ``vulntarget-auth`` -> authenticated."""
+    from .sites import profile_map
+    return ("authenticated context" if profile_map(site)
+            else "unauthenticated context")
+
+
+def _affected_params(check_id: str) -> list[str] | None:
+    """A21 D6.1: the login form's affected parameters, DERIVED from the
+    store — every parameter carried by a stored ``found``
+    ``sqli-login.php-*`` finding on ANY site (current or ``:authed``
+    batch), listed in the login form's field order (``user_name`` first,
+    then ``password`` — the A13 form-discovery order of ``/login.php``).
+    ``None`` for any non-login-form check_id (the meta line is absent)."""
+    if not check_id.startswith("sqli-login.php-"):
+        return None
+    prefix = "sqli-login.php-"
+    from . import sites as _sites
+    from .assess import AUTHED_RUN_SUFFIX
+    params: set[str] = set()
+    conn = db.connect()
+    try:
+        for s in _sites.load_sites():
+            sname = str(s.get("name") or "")
+            if not sname:
+                continue
+            for batch in (sname, sname + AUTHED_RUN_SUFFIX):
+                for r in db.latest_assess(conn, batch):
+                    cid = str(r.get("check_id") or "")
+                    if (cid.startswith(prefix)
+                            and r.get("status") == "found"
+                            and len(cid) > len(prefix)):
+                        params.add(cid[len(prefix):])
+    finally:
+        conn.close()
+    if not params:
+        return None
+    # The login form's CANONICAL field names — the report's own §Scope
+    # names the form's fields "user_name and password"; the store's
+    # check_id spelling of the user_name field is "user-name". Render the
+    # canonical field names in the login form's field order (the D6.1
+    # pinned line: user_name, password).
+    FORM_FIELD = {"user_name": "user_name", "user-name": "user_name",
+                  "password": "password"}
+    canon: list[str] = []
+    for p in sorted(params):
+        c = FORM_FIELD.get(p, p)
+        if c not in canon:
+            canon.append(c)
+    order = ("user_name", "password")
+    ordered = [p for p in order if p in canon]
+    ordered += [p for p in canon if p not in order]
+    return ordered
+
+
+def _merged_instances(check_id: str) -> list[tuple[dict, dict]]:
+    """A21 D5: the merge gate's instance set — ``(site, finding)`` for
+    every site (in SITE-NAME ASCENDING order, ADJ-3) whose
+    ``_pick(site_name, check_id)`` resolution (current batch, then the
+    ``:authed`` shadow fallback — the A14/A16 logic, unchanged) returns a
+    renderable ``found`` finding for the twin id. Live: exactly
+    ``[vulntarget, vulntarget-auth]`` (``dvwa`` has no twin ids;
+    ``vulntarget-bad`` has no stored batch)."""
+    from . import sites as _sites
+    out: list[tuple[dict, dict]] = []
+    for s in sorted(_sites.load_sites(),
+                    key=lambda x: str(x.get("name") or "")):
+        f = _pick(str(s.get("name") or ""), check_id)
+        if f is not None:
+            out.append((s, f))
+    return out
+
+
+def _merged_header_md(instances: list[tuple[dict, dict]], day: str) -> list[str]:
+    """A21 D5: the merged report's shared header + meta + Scope + §1 + §2
+    (the FIRST instance's fields — ADJ-3, verified byte-identical across
+    the twins) + the D3 identity lines + the D6.1 affected-parameters line
+    (sqli-login only)."""
+    site0, f0 = instances[0]
+    sessions0 = _parse_sessions(f0.get("evidence") or "")
+    poc0 = sessions0[0]
+    claims = _claims(f0, sessions0)
+    sev = str(f0.get("severity") or "").upper()
+    score = f0.get("cvss_score")
+    score_s = f"{float(score):.1f}" if score not in (None, "") else "n/a"
+    c1 = None if len(sessions0) >= 2 else _c1_cvss_line(f0, claims["authed"])
+    if c1:
+        sev_line = (f"**{c1['label']} — CVSS {c1['score']:.1f}** "
+                    f"({c1['vector']})")
+        rating_line = c1["rating_line"]
+    else:
+        sev_line = (f"**{sev} — CVSS {score_s}** "
+                    f"({f0.get('cvss_vector') or 'vector n/a'})")
+        rating_line = ""
+    method_line = (
+        "- **Method:** detection-only, non-destructive — single-quote "
+        "probe and inert marker only; no data extracted, no state changed.")
+    urls = [str(s.get("url") or "") for s, _f in instances]
+    ctxs = [_instance_ctx(s) for s, _f in instances]
+    params = _affected_params(str(f0.get("check_id") or ""))
+    # A21 D6.1: the merged sqli-login header notes that the login form is
+    # injectable on BOTH user_name and password — the title carries both
+    # parameters (the D4-pinned row label), and the pinned meta line below
+    # repeats them (the A3.3 needle). Every other merged finding keeps the
+    # first instance's stored title (D5 skeleton).
+    cid0 = str(f0.get("check_id") or "")
+    if cid0.startswith("sqli-login.php-") and params:
+        form = cid0.split(".")[0].split("-", 1)[1]
+        quoted = " and ".join("'" + p + "'" for p in params)
+        title = f"SQL injection in the {form} form (parameters {quoted})"
+    else:
+        title = str(f0.get("title") or "Vulnerability")
+    lines = [
+        f"# [{sev}] {title} — affected on " + " and ".join(urls),
+        "",
+        "- **Target:** " + ", ".join(urls),
+        f"- **Date:** {day}",
+        f"- **Prepared by:** {IDENTITY_PREPARED_BY}",
+        f"- **Engagement:** {IDENTITY_ENGAGEMENT}",
+        "- **Status:** Verified — server response confirms the behaviour",
+        "- **Classification:** CONFIDENTIAL — prepared for program triage",
+        "- **Affected instances:** "
+        + " · ".join(f"{u} ({c})" for u, c in zip(urls, ctxs)),
+    ]
+    if params:
+        # A21 D6.1: BOTH affected parameters noted — the single pinned meta
+        # line, right under 'Affected instances:'.
+        lines.append("- **Affected parameters:** " + ", ".join(params))
+    lines += [
+        "",
+        "## Scope & Assets",
+        "",
+        f"- **Assessor:** {IDENTITY_ASSESSOR}",
+        f"- **In-scope assets:** {claims['scope']}",
+        method_line,
+        "",
+        "## 1. Severity",
+        "",
+        sev_line,
+        *([rating_line] if rating_line else []),
+        "",
+        f"- CWE: {f0.get('cwe') or 'n/a'}  ·  OWASP: {f0.get('owasp') or 'n/a'}",
+        f"- Description: {f0.get('description') or ''}",
+        "",
+        "## 2. Business Impact",
+        "",
+    ]
+    lines += [f"- {b}" for b in _impact_bullets(f0, claims["authed"])]
+    lines += [
+        "",
+        "## 3. Proof of Concept",
+        "",
+        "### 3.1 Steps to reproduce",
+        "",
+    ]
+    return lines
+
+
+def _md_merged(instances: list[tuple[dict, dict]], day: str,
+               generated: str) -> str:
+    """A21 D5/D6: the merged (one weakness, >=2 instances) md report — the
+    pinned D5 skeleton (the oredirect A3.2 byte-exact appendix): shared
+    header/meta/§1/§2/§4/§5/Dedup/§6 from the FIRST instance + per-instance
+    §3.1–§3.6 blocks under the pinned ``#### Instance N — <url> (<context>)``
+    subheaders. Every per-instance content line is byte-identical to the
+    single-instance render's corresponding block (the same section
+    builders); the D5 honesty invariant holds — BOTH instances keep their
+    full §3 (PoC + evidence + replay)."""
+    site0, f0 = instances[0]
+    lines = _merged_header_md(instances, day)
+    # 3.1 — per-instance steps.
+    for i, (s, f) in enumerate(instances, 1):
+        sessions = _parse_sessions(f.get("evidence") or "")
+        poc = sessions[0]
+        steps = (_steps_dual(str(s.get("url") or ""), f, sessions)
+                 if len(sessions) >= 2
+                 else _steps(str(s.get("url") or ""), f, poc))
+        lines += [
+            f"#### Instance {i} — {s.get('url')} ({_instance_ctx(s)})",
+            "",
+        ]
+        lines += [f"{n}. {st}" for n, st in enumerate(steps, 1)]
+        lines.append("")
+    # 3.2 — per-instance captured request.
+    lines += ["### 3.2 Exact request (captured at detection time)", ""]
+    for i, (s, f) in enumerate(instances, 1):
+        poc = _parse_sessions(f.get("evidence") or "")[0]
+        block = ["```http"]
+        if poc.get("url"):
+            block.append(_poc_http_block(poc))
+        else:
+            block.append("```")
+        block.append("```")
+        lines += [f"#### Instance {i} — {s.get('url')} ({_instance_ctx(s)})",
+                  ""] + block + [""]
+    # 3.3 — ssrf: ONE shared D1 pointer paragraph (no instance subheaders);
+    # every other category: per-instance curls, byte-identical to the
+    # single-instance render.
+    lines += ["### 3.3 Replayable curl", ""]
+    if (f0.get("category") or "") == "ssrf":
+        lines += [_SSRF_33_POINTER, ""]
+    else:
+        for i, (s, f) in enumerate(instances, 1):
+            poc = _parse_sessions(f.get("evidence") or "")[0]
+            lines += [
+                f"#### Instance {i} — {s.get('url')} ({_instance_ctx(s)})",
+                "",
+                "```bash",
+                _curl(poc),
+                "```",
+                "",
+            ]
+    # 3.4 — per-instance response (the esc lines — ESCAPING CHECK / TAG
+    # REFLECTION / TAG REFLECTION BODY / EXECUTION REPLAY PAYLOAD — follow
+    # each instance's fence, byte-identical to the single-instance render).
+    lines += ["### 3.4 Server response (truncated, verbatim)", ""]
+    for i, (s, f) in enumerate(instances, 1):
+        poc = _parse_sessions(f.get("evidence") or "")[0]
+        lines += [
+            f"#### Instance {i} — {s.get('url')} ({_instance_ctx(s)})",
+            "",
+            "```http",
+            _status_line(poc) + "\n",
+            _resp_body_slot(f, poc),
+            "```",
+        ]
+        if poc.get("escaping"):
+            # A17 C2 / A20 D2 / A21 D2: the stored escaping lines in the
+            # pinned render order (ADJ-5).
+            esc = [f"ESCAPING CHECK: {poc['escaping']}"]
+            if poc.get("tag_reflection"):
+                esc.append(f"TAG REFLECTION: {poc['tag_reflection']}")
+            if poc.get("reflection_body"):
+                esc.append(f"TAG REFLECTION BODY: {poc['reflection_body']}")
+            if poc.get("replay"):
+                esc.append(poc["replay"])
+            lines += [""] + esc
+        elif (poc.get("replay")
+                and (f.get("category") or "") == "injection"):
+            lines += ["", poc["replay"]]
+        lines.append("")
+    # 3.5 — per-instance class evidence (BOTH instances' full verbatim
+    # evidence — the D5 honesty invariant).
+    if any((f.get("evidence") or "").strip() for _s, f in instances):
+        lines += ["### 3.5 Class evidence (captured verbatim)", ""]
+        for i, (s, f) in enumerate(instances, 1):
+            ev = (f.get("evidence") or "").strip()
+            if not ev:
+                continue
+            lines += [
+                f"#### Instance {i} — {s.get('url')} ({_instance_ctx(s)})",
+                "",
+                "```text",
+                ev,
+                "```",
+                "",
+            ]
+    # 3.6 — per-instance replay block (the FROZEN A18 C3 SSRF block / the
+    # FROZEN A19 XSS beacon block, byte-identical inside, each instance's
+    # own endpoint).
+    cat0 = f0.get("category") or ""
+    if cat0 == "ssrf":
+        contents = [_ssrf_36_md_content(f, _parse_sessions(f.get("evidence") or "")[0])
+                    for _s, f in instances]
+        if any(c is not None for c in contents):
+            lines += ["### 3.6 SELF-CONTAINED REPLAY (canary)", ""]
+            for i, (s, f) in enumerate(instances, 1):
+                content = contents[i - 1]
+                if content is None:
+                    continue
+                lines += [
+                    f"#### Instance {i} — {s.get('url')} ({_instance_ctx(s)})",
+                    "",
+                ] + content + [""]
+    elif cat0 == "jsonxss":
+        contents = []
+        for _s, f in instances:
+            poc = _parse_sessions(f.get("evidence") or "")[0]
+            blk = _exec_replay_block(f, poc)
+            contents.append(_exec_replay_md_content(blk) if blk else None)
+        if any(c is not None for c in contents):
+            lines += ["### 3.6 EXECUTION REPLAY (live browser)", ""]
+            for i, (s, f) in enumerate(instances, 1):
+                content = contents[i - 1]
+                if content is None:
+                    continue
+                lines += [
+                    f"#### Instance {i} — {s.get('url')} ({_instance_ctx(s)})",
+                    "",
+                ] + content + [""]
+    # §4–§6 — the first instance's shared blocks (ADJ-3, verified
+    # identical across the twins).
+    lines += [
+        "## 4. Remediation",
+        "",
+        f0.get("remediation") or "Apply the standard remediation for this "
+        "vulnerability class.",
+        "",
+        "## 5. References",
+        "",
+    ]
+    lines += [f"- {u}" for u in (f0.get("references") or "").split("; ")
+              if u.strip()]
+    lines += [
+        "",
+        "## Deduplication",
+        "",
+        "- Configuration findings (security headers, CSP, TLS) are reported "
+        "separately and are not part of this vulnerability report.",
+        f"- This finding is not a re-report of a configuration weakness: "
+        f"it is {_claims(f0, _parse_sessions(f0.get('evidence') or ''))['dedup']}",
+        "",
+        "## 6. Disclosure Note",
+        "",
+        _claims(f0, _parse_sessions(f0.get('evidence') or ''))["disclosure"],
+        "",
+        f"_Report generated {generated} {IDENTITY_FOOTER}_",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _html_merged(instances: list[tuple[dict, dict]], day: str,
+                 generated: str) -> str:
+    """A21 D5/D6: the merged html twin — the same structure as the merged
+    md with the A19 html rules (escaped ``<pre>``/``<p>``, ZERO literal
+    triple-backticks in the .html, ``<h4>`` instance subheaders)."""
+    site0, f0 = instances[0]
+    sessions0 = _parse_sessions(f0.get("evidence") or "")
+    claims = _claims(f0, sessions0)
+    sev = str(f0.get("severity") or "").upper()
+    score = f0.get("cvss_score")
+    score_s = f"{float(score):.1f}" if score not in (None, "") else "n/a"
+    color = {"CRITICAL": "#b91c1c", "HIGH": "#c2410c",
+             "MEDIUM": "#a16207"}.get(sev, "#15803d")
+    c1 = None if len(sessions0) >= 2 else _c1_cvss_line(f0, claims["authed"])
+    if c1:
+        sev_line_html = (f"<b>{_e(c1['label'])} — CVSS {c1['score']:.1f}</b> "
+                         f"<code>{_e(c1['vector'])}</code>")
+        rating_html = f"<p>{_e(c1['rating_line'])}</p>"
+    else:
+        sev_line_html = (f"<b>{_e(sev)} — CVSS {score_s}</b> "
+                         f"<code>{_e(f0.get('cvss_vector') or '')}</code>")
+        rating_html = ""
+
+    def li(items):
+        return "".join(f"<li>{_e(x)}</li>" for x in items)
+
+    urls = [str(s.get("url") or "") for s, _f in instances]
+    ctxs = [_instance_ctx(s) for s, _f in instances]
+    params = _affected_params(str(f0.get("check_id") or ""))
+    style = (
+        "body{font:15px/1.55 system-ui,Segoe UI,Roboto,sans-serif;max-width:860px;"
+        "margin:32px auto;padding:0 20px;color:#111827}"
+        "h1{font-size:24px;line-height:1.3}h2{font-size:18px;border-bottom:2px solid #e5e7eb;"
+        "padding-bottom:6px;margin-top:34px}"
+        f".badge{{display:inline-block;background:{color};color:#fff;padding:3px 12px;"
+        "border-radius:6px;font-weight:700;font-size:14px;letter-spacing:.4px}}"
+        ".meta{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;"
+        "padding:12px 16px;margin:18px 0}"
+        ".meta div{margin:3px 0}"
+        "pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:8px;"
+        "overflow-x:auto;font-size:13px;line-height:1.5}"
+        "code{font-family:ui-monospace,Menlo,Consolas,monospace}"
+        "ol li,ul li{margin:4px 0}"
+        ".foot{margin-top:36px;padding-top:14px;border-top:1px solid #e5e7eb;"
+        "font-size:12px;color:#6b7280}"
+    )
+    h = (
+        "<!doctype html><html><head><meta charset=\"utf-8\">\n"
+        f"<title>{_e(f0.get('title') or 'Vulnerability')}</title>\n"
+        "<style>\n" + style + "\n</style></head><body>\n"
+        f"<h1><span class=\"badge\">{_e(sev)}</span> {_e(f0.get('title') or '')}</h1>\n"
+        "<div class=\"meta\">\n"
+        f"<div><b>Target:</b> {_e(', '.join(urls))}</div>\n"
+        f"<div><b>Date:</b> {_e(day)}</div>\n"
+        f"<div><b>Prepared by:</b> {_e(IDENTITY_PREPARED_BY)}</div>\n"
+        f"<div><b>Engagement:</b> {_e(IDENTITY_ENGAGEMENT)}</div>\n"
+        "<div><b>Status:</b> Verified — server response confirms the behaviour</div>\n"
+        "<div><b>Classification:</b> CONFIDENTIAL — prepared for program triage</div>\n"
+        "<div><b>Affected instances:</b> "
+        f"{_e(' · '.join(f'{u} ({c})' for u, c in zip(urls, ctxs)))}</div>\n"
+        + (f"<div><b>Affected parameters:</b> {_e(', '.join(params))}</div>\n"
+           if params else "")
+        + "</div>\n"
+        "<h2>Scope & Assets</h2>\n"
+        "<ul>\n"
+        f"<li><b>Assessor:</b> {_e(IDENTITY_ASSESSOR)}</li>\n"
+        f"<li><b>In-scope assets:</b> {_e(claims['scope'])}</li>\n"
+        "<li><b>Method:</b> detection-only, non-destructive — "
+        "single-quote probe and inert marker only; no data extracted, "
+        "no state changed.</li>\n"
+        "</ul>\n"
+        "<h2>1. Severity</h2>\n"
+        + sev_line_html + "\n"
+        + (rating_html + "\n" if rating_html else "")
+        + f"<p>CWE: {_e(f0.get('cwe') or '')} &middot; OWASP: {_e(f0.get('owasp') or '')}</p>\n"
+        + f"<p>{_e(f0.get('description') or '')}</p>\n"
+        + "<h2>2. Business Impact</h2>\n"
+        + f"<ul>{li(_impact_bullets(f0, claims['authed']))}</ul>\n"
+        + "<h2>3. Proof of Concept</h2>\n"
+        + "<h3>3.1 Steps to reproduce</h3>\n"
+    )
+    for i, (s, f) in enumerate(instances, 1):
+        sessions = _parse_sessions(f.get("evidence") or "")
+        poc = sessions[0]
+        steps = (_steps_dual(str(s.get("url") or ""), f, sessions)
+                 if len(sessions) >= 2
+                 else _steps(str(s.get("url") or ""), f, poc))
+        h += (f"<h4>Instance {i} — {_e(s.get('url'))} ({_e(_instance_ctx(s))})</h4>"
+              f"<ol>{li(steps)}</ol>\n")
+    h += "<h3>3.2 Exact request (captured at detection time)</h3>\n"
+    for i, (s, f) in enumerate(instances, 1):
+        poc = _parse_sessions(f.get("evidence") or "")[0]
+        block = (f"{poc.get('method')} {poc.get('url')}\n"
+                 + (f"Cookie: {poc['cookie']}\n" if poc.get("cookie") else "")
+                 + (f"Content-Type: {_ct_for(poc['body'])}\n\n"
+                    f"{poc['body']}" if poc.get("body") else ""))
+        h += (f"<h4>Instance {i} — {_e(s.get('url'))} ({_e(_instance_ctx(s))})</h4>"
+              "<pre>" + _e(block) + "</pre>\n")
+    h += "<h3>3.3 Replayable curl</h3>\n"
+    if (f0.get("category") or "") == "ssrf":
+        h += "<p>" + _e(_SSRF_33_POINTER) + "</p>\n"
+    else:
+        for i, (s, f) in enumerate(instances, 1):
+            poc = _parse_sessions(f.get("evidence") or "")[0]
+            h += (f"<h4>Instance {i} — {_e(s.get('url'))} ({_e(_instance_ctx(s))})</h4>"
+                  "<pre>" + _e(_curl(poc)) + "</pre>\n")
+    h += "<h3>3.4 Server response (truncated)</h3>\n"
+    for i, (s, f) in enumerate(instances, 1):
+        poc = _parse_sessions(f.get("evidence") or "")[0]
+        h += (f"<h4>Instance {i} — {_e(s.get('url'))} ({_e(_instance_ctx(s))})</h4>"
+              "<pre>" + _e(_status_line(poc) + "\n")
+              + _e(_resp_body_slot(f, poc)) + "</pre>\n")
+    if any((f.get("evidence") or "").strip() for _s, f in instances):
+        h += "<h3>3.5 Class evidence (captured verbatim)</h3>\n"
+        for i, (s, f) in enumerate(instances, 1):
+            ev = (f.get("evidence") or "").strip()
+            if not ev:
+                continue
+            h += (f"<h4>Instance {i} — {_e(s.get('url'))} ({_e(_instance_ctx(s))})</h4>"
+                  "<pre>" + _e(ev) + "</pre>\n")
+    cat0 = f0.get("category") or ""
+    if cat0 == "ssrf":
+        if any(_ssrf_36_html_content(f, _parse_sessions(f.get("evidence") or "")[0])
+               for _s, f in instances):
+            h += "<h3>3.6 SELF-CONTAINED REPLAY (canary)</h3>\n"
+            for i, (s, f) in enumerate(instances, 1):
+                content = _ssrf_36_html_content(
+                    f, _parse_sessions(f.get("evidence") or "")[0])
+                if not content:
+                    continue
+                h += (f"<h4>Instance {i} — {_e(s.get('url'))} ({_e(_instance_ctx(s))})</h4>"
+                      + content + "\n")
+    elif cat0 == "jsonxss":
+        blocks = []
+        for _s, f in instances:
+            poc = _parse_sessions(f.get("evidence") or "")[0]
+            blk = _exec_replay_block(f, poc)
+            blocks.append(_exec_replay_html_content(blk) if blk else "")
+        if any(blocks):
+            h += "<h3>3.6 EXECUTION REPLAY (live browser)</h3>\n"
+            for i, (s, f) in enumerate(instances, 1):
+                if not blocks[i - 1]:
+                    continue
+                h += (f"<h4>Instance {i} — {_e(s.get('url'))} ({_e(_instance_ctx(s))})</h4>"
+                      + blocks[i - 1] + "\n")
+    h += (
+        "<h2>4. Remediation</h2>\n"
+        + _remediation_html(
+            f0.get("remediation")
+            or "Apply the standard remediation for this vulnerability class.")
+        + "\n"
+        "<h2>5. References</h2>\n"
+        + f"<ul>{li([u.strip() for u in (f0.get('references') or '').split('; ') if u.strip()])}</ul>\n"
+        "<h2>Deduplication</h2>\n"
+        "<ul>\n"
+        "<li>Configuration findings (security headers, CSP, TLS) are reported separately and are not part of this vulnerability report.</li>\n"
+        + f"<li>This finding is not a re-report of a configuration weakness: it is {_e(claims['dedup'])}</li>\n"
+        "</ul>\n"
+        "<h2>6. Disclosure Note</h2>\n"
+        + f"<p>{_e(claims['disclosure'])}</p>\n"
+        + f"<div class=\"foot\">Report generated {_e(generated)} {IDENTITY_FOOTER}</div>\n"
+        "</body></html>"
+    )
+    return h
+
+
+def _run_bounty_merged(instances: list[tuple[dict, dict]], day: str,
+                       generated: str) -> int:
+    """A21 D5/D6: write the merged report pair (site-neutral naming, ADJ-1),
+    DELETE the stale per-site twin files from the day directory (ADJ-8 —
+    the merge is a replacement), and log exactly one ``bounty`` audit row."""
+    check_id = str(instances[0][1].get("check_id") or "")
+    out_dir = paths.home_dir() / "reports" / day
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for s, _f in instances:
+        slug = report.slugify(str(s.get("name") or ""))
+        tag = check_id[:40]
+        for ext in (".md", ".html"):
+            stale = out_dir / f"{slug}_bounty_{tag}{ext}"
+            if stale.exists():
+                stale.unlink()
+    md_path = out_dir / f"bounty_{check_id}.md"
+    html_path = out_dir / f"bounty_{check_id}.html"
+    md_path.write_text(_md_merged(instances, day, generated), encoding="utf-8")
+    html_path.write_text(_html_merged(instances, day, generated),
+                         encoding="utf-8")
+    sites_txt = ", ".join(str(s.get("name") or "") for s, _f in instances)
+    print(f"BOUNTY MERGED {check_id}: sites={sites_txt} "
+          f"md={md_path.name} html={html_path.name}", flush=True)
+    db.log_action("bounty", target=check_id, result="written_merged",
+                  detail=(f"check_id={check_id} sites={sites_txt} day={day}"))
+    return 0
+
+
+def _ctx_for_url(url: str) -> str:
+    """A21 D4: the context label for a delivered instance URL — DERIVED
+    from the site registry (the SAME derivation as the merged reports'
+    instance lines): ``authenticated context`` iff the matching site dict
+    carries a non-empty auth profile map, else ``unauthenticated context``.
+    ``context n/a`` when the URL is not a registered in-scope site."""
+    from . import sites as _sites
+    for s in _sites.load_sites():
+        if str(s.get("url") or "") == url:
+            return _instance_ctx(s)
+    return "context n/a"
+
+
+def _summary_rows(out_dir) -> list[dict]:
+    """A21 D4 (ADJ-11): the findings table as a VIEW OVER THE DELIVERED
+    PACKAGE — parsed from the rendered finding reports in the day
+    directory (``*_bounty_*.md`` + ``bounty_*.md``, excluding
+    ``ASSESSMENT_SUMMARY.md`` itself). Each row carries the report's OWN
+    §1 headline line verbatim (severity label + score + vector — NO
+    re-derivation, A17 C1 untouched) + its title + its affected instances
+    (with context labels) + its filename. Row order = score descending,
+    ties by check_id ascending (the D4/D6.3 pinned order)."""
+    rows = []
+    for p in sorted(out_dir.iterdir()):
+        if not p.name.endswith(".md") or p.name == "ASSESSMENT_SUMMARY.md":
+            continue
+        base = p.name[:-3]
+        if base.startswith("bounty_"):
+            cid = base[len("bounty_"):]
+        else:
+            _, _, cid = base.rpartition("_bounty_")
+        if not cid:
+            continue
+        md = p.read_text(encoding="utf-8")
+        m1 = re.search(r"^\*\*([A-Z]+) — CVSS (\d+(?:\.\d+)?)\*\* "
+                       r"\((CVSS:[^()\n]+)\)", md, re.M)
+        if not m1:
+            continue  # not a finding report
+        mtitle = re.match(r"^# \[[A-Z]+\] (.+)$", md, re.M)
+        if not mtitle:
+            continue
+        title = mtitle.group(1)
+        title = title.split(" — affected on ", 1)[0]
+        title = title.rsplit(" — http", 1)[0]
+        # A21 D4 (A6.4-pinned row labels): the xss-admin row annotates the
+        # admin-form context of its own endpoint (xss-admin.php-*); the
+        # sqli-login row already carries BOTH parameters in its merged
+        # title (D6.1). Every other row's label IS its report title.
+        if cid.startswith("xss-admin.php-"):
+            title += " (admin form)"
+        ma = re.search(r"^- \*\*Affected instances:\*\* (.+)$", md, re.M)
+        if ma:
+            instances = [c.strip() for c in ma.group(1).split(" · ")
+                         if c.strip()]
+        else:
+            mt = re.search(r"^- \*\*Target:\*\* (.+)$", md, re.M)
+            url = mt.group(1).strip() if mt else ""
+            instances = [f"{url} ({_ctx_for_url(url)})"] if url else []
+        rows.append({
+            "check_id": cid,
+            "finding": title,
+            "sev": m1.group(1),
+            "score": m1.group(2),
+            "vector": m1.group(3),
+            "instances": instances,
+            "report": p.name,
+        })
+    rows.sort(key=lambda r: (-float(r["score"]), r["check_id"]))
+    return rows
+
+
+def _summary_md(day: str, generated: str, rows: list[dict]) -> str:
+    """A21 D4: the executive summary md — the D4-pinned structure (A6.4):
+    identity block (ADJ-9, one identity — the SAME D3 constants), scope,
+    the N-row findings table (scores carried over verbatim from each
+    report's §1 line — ADJ-10), Methodology / Limitations / Disclosure."""
+    seen: dict[str, str] = {}
+    for r in rows:
+        for inst in r["instances"]:
+            if inst not in seen:
+                seen[inst] = inst
+    scope = " · ".join(seen)
+    lines = [
+        f"# Security Assessment Summary — {day}",
+        "",
+        f"- **Date:** {day}",
+        f"- **Prepared by:** {IDENTITY_PREPARED_BY}",
+        f"- **Engagement:** {IDENTITY_ENGAGEMENT}",
+        f"- **Assessor:** {IDENTITY_ASSESSOR}",
+        f"- **Scope:** {scope}",
+        "- **Classification:** CONFIDENTIAL — prepared for program triage",
+        "",
+        f"## Findings ({len(rows)} unique weaknesses)",
+        "",
+        "| # | Finding | Severity | CVSS (vector) | Affected instances | Report |",
+        "|---|---------|----------|---------------|--------------------|--------|",
+    ]
+    for i, r in enumerate(rows, 1):
+        lines.append(
+            f"| {i} | {r['finding']} | {r['sev']} | "
+            f"{r['score']} ({r['vector']}) | "
+            f"{', '.join(r['instances'])} | {r['report']} |")
+    lines += [
+        "",
+        "## Methodology",
+        "",
+        "- Automated, detection-only assessment: single-quote / "
+        "inert-marker probes and pinned class payloads only — no data "
+        "extraction, no state change, no destructive testing.",
+        "- Bounded probes: fixed per-family budgets (injection 24, JSON "
+        "API 34) — never exceeded, never extended in this engagement.",
+        "- Every finding ships a self-contained replay block "
+        "(operator-run); the scanner itself is headless and does not "
+        "execute reflected payloads.",
+        "- CVSS v3.1 scores are derived from the stored vector at render "
+        "time — never pinned, never hand-adjusted.",
+        "",
+        "## Limitations",
+        "",
+        "- Detection-only: findings are demonstrated with inert markers "
+        "and verbatim evidence; no exploitation beyond the bounded probes "
+        "above.",
+        "- Ephemeral canaries: the SSRF canary and the XSS beacon exist "
+        "only for the duration of their replay blocks; the loopback ports "
+        "close automatically.",
+        "- Scope is limited to the declared in-scope targets and their "
+        "named endpoints; no out-of-scope hosts, no social-engineering, "
+        "no physical testing.",
+        "- Store-dependent snippets (e.g. the jsonxss view snippet) "
+        "reflect the comment-store contents at render time.",
+        "",
+        "## Disclosure Policy",
+        "",
+        "Findings are prepared for the program owner's triage. The reports "
+        "are self-contained: every claim is backed by verbatim captured "
+        "evidence and an operator-run replay block. No third-party "
+        "disclosure is made; the operator retains disclosure control.",
+        "",
+        f"_Report generated {generated} {IDENTITY_FOOTER}_",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _summary_html(day: str, generated: str, rows: list[dict]) -> str:
+    """A21 D4: the executive summary html twin — the SAME structure, the
+    table cells ESCAPED (the ``<id>`` in the idor row becomes ``&lt;id&gt;``),
+    ZERO literal triple-backticks in the .html."""
+    seen: dict[str, str] = {}
+    for r in rows:
+        for inst in r["instances"]:
+            if inst not in seen:
+                seen[inst] = inst
+    scope = " · ".join(seen)
+    h = (
+        "<!doctype html><html><head><meta charset=\"utf-8\">\n"
+        f"<title>Security Assessment Summary — {_e(day)}</title>\n"
+        "<style>\n"
+        "body{font:15px/1.55 system-ui,Segoe UI,Roboto,sans-serif;max-width:1000px;"
+        "margin:32px auto;padding:0 20px;color:#111827}"
+        "h1{font-size:24px;line-height:1.3}h2{font-size:18px;border-bottom:2px solid #e5e7eb;"
+        "padding-bottom:6px;margin-top:34px}"
+        ".meta{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;"
+        "padding:12px 16px;margin:18px 0;padding-left:32px;list-style:none}"
+        ".meta li{margin:3px 0}"
+        "table{border-collapse:collapse;width:100%;margin:12px 0}"
+        "th,td{border:1px solid #e5e7eb;padding:6px 10px;text-align:left;"
+        "font-size:13px;vertical-align:top}"
+        "th{background:#f1f5f9}"
+        ".foot{margin-top:36px;padding-top:14px;border-top:1px solid #e5e7eb;"
+        "font-size:12px;color:#6b7280}"
+        "\n</style></head><body>\n"
+        f"<h1>Security Assessment Summary — {_e(day)}</h1>\n"
+        "<ul class=\"meta\">\n"
+        f"<li><b>Date:</b> {_e(day)}</li>\n"
+        f"<li><b>Prepared by:</b> {_e(IDENTITY_PREPARED_BY)}</li>\n"
+        f"<li><b>Engagement:</b> {_e(IDENTITY_ENGAGEMENT)}</li>\n"
+        f"<li><b>Assessor:</b> {_e(IDENTITY_ASSESSOR)}</li>\n"
+        f"<li><b>Scope:</b> {_e(scope)}</li>\n"
+        "<li><b>Classification:</b> CONFIDENTIAL — prepared for program triage</li>\n"
+        "</ul>\n"
+        f"<h2>Findings ({len(rows)} unique weaknesses)</h2>\n"
+        "<table>\n"
+        "<tr><th>#</th><th>Finding</th><th>Severity</th><th>CVSS (vector)</th>"
+        "<th>Affected instances</th><th>Report</th></tr>\n"
+    )
+    for i, r in enumerate(rows, 1):
+        h += (f"<tr><td>{i}</td><td>{_e(r['finding'])}</td>"
+              f"<td>{_e(r['sev'])}</td>"
+              f"<td>{_e(r['score'])} ({_e(r['vector'])})</td>"
+              f"<td>{_e(', '.join(r['instances']))}</td>"
+              f"<td>{_e(r['report'])}</td></tr>\n")
+    h += (
+        "</table>\n"
+        "<h2>Methodology</h2>\n"
+        "<ul>\n"
+        "<li>Automated, detection-only assessment: single-quote / inert-marker probes and pinned class payloads only — no data extraction, no state change, no destructive testing.</li>\n"
+        "<li>Bounded probes: fixed per-family budgets (injection 24, JSON API 34) — never exceeded, never extended in this engagement.</li>\n"
+        "<li>Every finding ships a self-contained replay block (operator-run); the scanner itself is headless and does not execute reflected payloads.</li>\n"
+        "<li>CVSS v3.1 scores are derived from the stored vector at render time — never pinned, never hand-adjusted.</li>\n"
+        "</ul>\n"
+        "<h2>Limitations</h2>\n"
+        "<ul>\n"
+        "<li>Detection-only: findings are demonstrated with inert markers and verbatim evidence; no exploitation beyond the bounded probes above.</li>\n"
+        "<li>Ephemeral canaries: the SSRF canary and the XSS beacon exist only for the duration of their replay blocks; the loopback ports close automatically.</li>\n"
+        "<li>Scope is limited to the declared in-scope targets and their named endpoints; no out-of-scope hosts, no social-engineering, no physical testing.</li>\n"
+        "<li>Store-dependent snippets (e.g. the jsonxss view snippet) reflect the comment-store contents at render time.</li>\n"
+        "</ul>\n"
+        "<h2>Disclosure Policy</h2>\n"
+        "<p>Findings are prepared for the program owner's triage. The reports are self-contained: every claim is backed by verbatim captured evidence and an operator-run replay block. No third-party disclosure is made; the operator retains disclosure control.</p>\n"
+        f"<div class=\"foot\">Report generated {_e(generated)} {IDENTITY_FOOTER}</div>\n"
+        "</body></html>"
+    )
+    return h
+
+
+def run_summary() -> int:
+    """A21 D4: the engagement-level executive summary — writes
+    ``reports/<day>/ASSESSMENT_SUMMARY.md`` + ``.html`` (a VIEW OVER THE
+    DELIVERED PACKAGE — additive, never alters a finding report's bytes)
+    and EXACTLY ONE audit row (``action='summary'``). Exit 0 written,
+    1 no finding reports in the day directory."""
+    day = report.today()
+    generated = utc_now_iso()
+    out_dir = paths.home_dir() / "reports" / day
+    if not out_dir.is_dir():
+        print(f"NO REPORTS for {day} — render the bounty reports first",
+              flush=True)
+        db.log_action("summary", target=day, result="no_reports", detail="")
+        return 1
+    rows = _summary_rows(out_dir)
+    if not rows:
+        print(f"NO FINDING REPORTS in {out_dir}", flush=True)
+        db.log_action("summary", target=day, result="no_reports", detail="")
+        return 1
+    (out_dir / "ASSESSMENT_SUMMARY.md").write_text(
+        _summary_md(day, generated, rows), encoding="utf-8")
+    (out_dir / "ASSESSMENT_SUMMARY.html").write_text(
+        _summary_html(day, generated, rows), encoding="utf-8")
+    print(f"SUMMARY {day}: findings={len(rows)} "
+          f"md=ASSESSMENT_SUMMARY.md html=ASSESSMENT_SUMMARY.html", flush=True)
+    db.log_action("summary", target=day, result="written",
+                  detail=f"findings={len(rows)} day={day}")
+    return 0
 
 
 def run_bounty(site: dict, check_id: str | None = None) -> int:
@@ -1816,6 +2690,17 @@ def run_bounty(site: dict, check_id: str | None = None) -> int:
 
     day = report.today()
     generated = utc_now_iso()
+    # A21 D5/D6 merge gate (contract s21 D5, ADJ-2): fires ONLY for the 6
+    # pinned twin ids AND ONLY when >= 2 distinct sites carry a renderable
+    # 'found' finding for the id — the merge path writes the site-neutral
+    # ``bounty_{check_id}.{md,html}`` pair and DELETES the stale per-site
+    # twin files (ADJ-8). One site (hermetic) falls through to the
+    # A20 single-instance render, byte-identical.
+    cid = str(f.get("check_id") or "")
+    if cid in _MERGED_TWIN_CHECK_IDS:
+        instances = _merged_instances(cid)
+        if len(instances) >= 2:
+            return _run_bounty_merged(instances, day, generated)
     slug = report.slugify(name)
     tag = str(f.get("check_id") or "top")[:40]
     out_dir = paths.home_dir() / "reports" / day
@@ -1832,4 +2717,4 @@ def run_bounty(site: dict, check_id: str | None = None) -> int:
     return 0
 
 
-__all__ = ["run_bounty", "_parse_poc"]
+__all__ = ["run_bounty", "run_summary", "_parse_poc"]

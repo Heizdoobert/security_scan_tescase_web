@@ -99,6 +99,15 @@ XSS_TAG_REFLECTION_LINE = (
     " — served UNESCAPED in the response (live element, "
     "captured verbatim)")
 
+#: A21 D2: the TAG REFLECTION BODY line prefix (BYTE-EXACT — A6 needle). The
+#: line = prefix + the single line (stripped) of the HTML-probe response body
+#: that contains the literal XSS_HTML_PROBE (the live <b>x</b> served
+#: unescaped). VERBATIM capture of an already-served response — ZERO new
+#: probes (the XSS_HTML_PROBE is already sent; its reflection fired
+#: ESCAPING_VERBATIM_LINE). Appended ONLY on the unescaped-verbatim branch
+#: (precision over recall — the escaped branch gains nothing).
+XSS_BODY_LINE_PREFIX = "TAG REFLECTION BODY: "
+
 OWASP_INJECTION = "A03:2021 Injection"
 
 
@@ -567,6 +576,13 @@ def run_injection(site: dict, session=None) -> tuple[int, list[dict], str]:
                     # XSS_HTML_PROBE is already sent; its verbatim
                     # reflection is what fired ESCAPING_VERBATIM_LINE).
                     f2["evidence"] += "\n" + XSS_TAG_REFLECTION_LINE
+                    # A21 D2: the verbatim body line of the probe's OWN
+                    # response — the line containing the live probe (ADJ-4).
+                    for _line in _decode(r_esc.get("body", b"")).splitlines():
+                        if XSS_HTML_PROBE in _line:
+                            f2["evidence"] += ("\n" + XSS_BODY_LINE_PREFIX
+                                               + _line.strip())
+                            break
                     # A19 D1: the pinned EXECUTION REPLAY evidence line —
                     # appended ONLY on the unescaped-verbatim branch
                     # (precision over recall), immediately after the
