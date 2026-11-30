@@ -41,4 +41,12 @@ thoughts/
 .superpowers/
 references/
 docs/*
-!docs/cve_hunter/
+!docs/cve_hunter/# Non-prod files (saved in dev branch)
+.github/skills/
+.superpowers/
+contracts/
+tasks/
+reports/qa/
+thoughts/
+Danh_Sach_Testcase_SQL_Injection.xlsx
+headers.txt
