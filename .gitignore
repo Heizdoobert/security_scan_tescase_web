@@ -41,7 +41,10 @@ thoughts/
 .superpowers/
 references/
 docs/*
-!docs/cve_hunter/# Non-prod files (saved in dev branch)
+!docs/cve_hunter/
+!docs/cve-hunter-flow.svg
+
+# Non-prod files (saved in dev branch)
 .github/skills/
 .superpowers/
 contracts/
