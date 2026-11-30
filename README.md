@@ -88,7 +88,7 @@ cve-hunter sites add http://target.com --permission full
 
 ```bash
 cve-hunter init                          # Initialize config
-cve-hunter sites add <url> --name <n>    # Add site (safe|full)
+cve-hunter sites add <url> --name <name> --permission safe|full
 cve-hunter sites list                    # List sites
 cve-hunter scan-all                      # Scan all sites
 cve-hunter scan <site>                   # Scan one site
