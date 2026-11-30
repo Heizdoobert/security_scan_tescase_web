@@ -43,6 +43,8 @@ references/
 docs/*
 !docs/cve_hunter/
 !docs/cve-hunter-flow.svg
+!docs/cve-hunter-flow.gif
+!docs/make_gif.py
 
 # Non-prod files (saved in dev branch)
 .github/skills/
