@@ -647,7 +647,35 @@ def _steps_dual(site_url: str, f: dict, sessions: list[dict]) -> list[str]:
     ]
 
 
+#: A22 D1: the CWE-918 (SSRF) honest impact framing (BYTE-EXACT —
+#: contracts/s22.md A6.1). EARLY RETURN (the A14-R2 pattern): replaces the
+#: stored `impact` base bullet (the pre-A22 overshoot — written by
+#: ssrf.py, detection code, NO-CHANGE) AND the A21 CWE-918 render bullets;
+#: one code path covers all 4 call sites (md/html x single/merged — ADJ-1).
+#: Bullet 2 is RETAINED byte-identical (ADJ-4 — honest: the captured
+#: canary hit demonstrates an unauthenticated server-side fetch); bullet 3
+#: marks the IMDS/pivoting chains as POTENTIAL, not demonstrated (the
+#: honesty fence — A6.1/A6.4: IMDS appears EXACTLY ONCE, on this bullet).
+_SSRF_HONEST_IMPACT = [
+    ("SSRF to loopback addresses — can reach local services on the same "
+     "host (localhost admin panels, 127.0.0.1 services); the captured "
+     "evidence is a loopback canary hit (127.0.0.1:18099), and that "
+     "loopback scope is the demonstrated impact."),
+    ("Requires no authentication — a single URL with a parameter the "
+     "application fetches server-side."),
+    ("Potential, not demonstrated: if the application were to fetch "
+     "non-loopback targets as well, the same unvalidated fetch could "
+     "reach internal services, admin interfaces and cloud metadata "
+     "endpoints (classic chains: credential theft (IMDS) and internal "
+     "pivoting) — the captured canary hit is loopback-only."),
+]
+
+
 def _impact_bullets(finding: dict, authed: bool) -> list[str]:
+    if (finding.get("cwe") or "") == "CWE-918":
+        # A22 D1: EARLY RETURN of the 3 pinned honest bullets (ADJ-1) —
+        # the stored impact overshoot is NOT rendered for CWE-918.
+        return list(_SSRF_HONEST_IMPACT)
     base = (finding.get("impact") or "").strip().rstrip(".")
     bullets = [base] if base else []
     cwe = finding.get("cwe", "")
@@ -706,16 +734,6 @@ def _impact_bullets(finding: dict, authed: bool) -> list[str]:
             "filter read-back, log/HTML poisoning, inclusion of "
             "attacker-controlled files).",
         ]
-    elif cwe == "CWE-918":
-        bullets += [
-            "Requires no authentication — a single URL with a parameter "
-            "the application fetches server-side.",
-            "The server's network position is the foothold: internal "
-            "services, admin interfaces and cloud metadata endpoints "
-            "reachable from the backend become reachable by an attacker; "
-            "classic chains reach credential theft (IMDS) and internal "
-            "pivoting.",
-        ]
     elif cwe == "CWE-601":
         bullets += [
             "One crafted link; a victim click lands on an attacker-"
@@ -749,6 +767,128 @@ def _impact_bullets(finding: dict, authed: bool) -> list[str]:
 _CHECK_ID_ALIASES = {
     "oredirect-redirect.php-url": "oredir-redirect.php-url",
 }
+
+#: A22 D2: per-check_id same-class dedup justification (BYTE-EXACT — A6.2).
+#: ADDITIVE: appended as ONE bullet AFTER the existing two ## Deduplication
+#: bullets, ONLY for these five check_ids; every other finding renders the
+#: A21 Deduplication section byte-identical (the 4 A21 unchanged reports are
+#: the controls — A5). HONEST (the A6.4 fence): each text acknowledges the
+#: consolidation risk, justifies the distinct endpoint + parameter + input
+#: channel, and never overclaims.
+_DEDUP_JUSTIFICATION = {
+    "sqli-login.php-password": (
+        "Same-class overlap acknowledged: this login-form SQL injection and "
+        "the JSON API SQL injection (bounty_jsonsqli-api-login-user) are the "
+        "same login function reached through two different input channels — a "
+        "strict program may consolidate them into one payout. They are "
+        "reported separately because the attack surfaces differ: this finding "
+        "is the HTML form endpoint /login.php (parameters 'user_name' and "
+        "'password', application/x-www-form-urlencoded); the JSON finding is "
+        "the API endpoint /api/login (field 'user', application/json). "
+        "Distinct endpoint, distinct parameter, distinct input channel (form "
+        "POST vs JSON API); if consolidated, the two reports together "
+        "document the full input-channel surface of the same login function."
+    ),
+    "jsonsqli-api-login-user": (
+        "Same-class overlap acknowledged: this JSON API SQL injection and "
+        "the login-form SQL injection (bounty_sqli-login.php-password) are "
+        "the same login function reached through two different input "
+        "channels — a strict program may consolidate them into one payout. "
+        "They are reported separately because the attack surfaces differ: "
+        "this finding is the JSON API endpoint /api/login (field 'user', "
+        "application/json, stateless public access); the form finding is the "
+        "HTML endpoint /login.php (parameters 'user_name' and 'password', "
+        "application/x-www-form-urlencoded). Distinct endpoint, distinct "
+        "parameter, distinct input channel (JSON API vs form POST); if "
+        "consolidated, the two reports together document the full "
+        "input-channel surface of the same login function."
+    ),
+    "xss-login.php-password": (
+        "Same-class overlap acknowledged: this reflected XSS and the other "
+        "XSS findings in this package (bounty_jsonxss-api-comment-body, "
+        "vulntarget-auth_bounty_xss-admin.php-name) share the CWE-79 class — "
+        "a strict program may consolidate same-class XSS instances. They are "
+        "reported separately because each is a distinct sink: this finding "
+        "reflects the login form's 'password' parameter on /login.php "
+        "(application/x-www-form-urlencoded, anonymous context, reflected "
+        "immediately); the JSON finding stores the 'body' field on "
+        "/api/comment (application/json) and the companion view "
+        "/api/comment/view serves it unescaped (stored-then-reflected); the "
+        "admin finding reflects the 'name' parameter on /admin.php "
+        "(authenticated member session). Distinct endpoint, distinct "
+        "parameter, distinct context for each; if consolidated, the three "
+        "reports together document the full reflected-XSS surface."
+    ),
+    "jsonxss-api-comment-body": (
+        "Same-class overlap acknowledged: this JSON API XSS and the other "
+        "XSS findings in this package (vulntarget_bounty_xss-login.php-"
+        "password, vulntarget-auth_bounty_xss-admin.php-name) share the "
+        "CWE-79 class — a strict program may consolidate same-class XSS "
+        "instances. They are reported separately because each is a distinct "
+        "sink: this finding stores the 'body' field on /api/comment "
+        "(application/json) and the companion view /api/comment/view serves "
+        "it unescaped (stored-then-reflected, anonymous context); the login "
+        "finding reflects the 'password' parameter on /login.php "
+        "(application/x-www-form-urlencoded, reflected immediately); the "
+        "admin finding reflects the 'name' parameter on /admin.php "
+        "(authenticated member session). Distinct endpoint, distinct "
+        "parameter, distinct sink behaviour for each; if consolidated, the "
+        "three reports together document the full reflected-XSS surface."
+    ),
+    "xss-admin.php-name": (
+        "Same-class overlap acknowledged: this admin-form reflected XSS and "
+        "the other XSS findings in this package (vulntarget_bounty_xss-"
+        "login.php-password, bounty_jsonxss-api-comment-body) share the "
+        "CWE-79 class — a strict program may consolidate same-class XSS "
+        "instances. They are reported separately because each is a distinct "
+        "sink: this finding reflects the 'name' parameter on /admin.php "
+        "(authenticated member session — the finding is session-scoped); the "
+        "login finding reflects the 'password' parameter on /login.php "
+        "(application/x-www-form-urlencoded, anonymous, reflected "
+        "immediately); the JSON finding stores the 'body' field on "
+        "/api/comment (application/json) and the companion view serves it "
+        "unescaped (stored-then-reflected). Distinct endpoint, distinct "
+        "parameter, distinct authentication context for each; if "
+        "consolidated, the three reports together document the full "
+        "reflected-XSS surface."
+    ),
+}
+
+#: A22 D3: the beacon 18199 KNOWN LIMITATION texts (BYTE-EXACT —
+#: contracts/s22.md A6.3). DOCUMENTED, not fixed (the 18199 literal in
+#: injection.py stays — unfreezing it would break the A19 frozen beacon
+#: pin; the risk outweighs the reproducibility benefit). D3.2: the
+#: paragraph appended AFTER the `## 6. Disclosure Note` paragraph, in the
+#: same 4 render seams as D2, rendered ONLY when the finding's evidence
+#: carries `EXECUTION REPLAY PAYLOAD:` (ADJ-3 — the live set is EXACTLY
+#: xss-login, jsonxss, xss-admin). D3.1: the bullet appended AFTER the 4
+#: A21 `## Limitations` bullets in the executive summary.
+_D3_DISCLOSURE_NOTE = (
+    "Known limitation: the execution-replay beacon in this report "
+    "listens on the fixed literal port 18199 (free-port fallback only "
+    "on collision — the actual bound port is written to the port file "
+    "immediately before serving). The port is a fixed literal, not "
+    "configurable; it is retained as-is and documented as a known "
+    "limitation."
+)
+_D3_SUMMARY_BULLET = (
+    "Known limitation (not fixed): the XSS execution-replay beacon "
+    "listens on the fixed literal port 18199 (free-port fallback only "
+    "on collision — the actual bound port is written to the port file "
+    "immediately before serving). Making the port configurable would "
+    "alter the frozen A19 beacon pin; the fixed literal is retained and "
+    "documented here as a known limitation."
+)
+
+
+def _d3_gate(finding: dict) -> bool:
+    """A22 D3.2: the evidence-driven pass-through (the A17 C2 / A19 /
+    A20 pattern) — True iff the finding's evidence carries the A19
+    ``EXECUTION REPLAY PAYLOAD:`` line (the first instance's evidence in
+    merged renders). Precision over recall: every other finding renders
+    the A21 Disclosure byte-identical."""
+    return "EXECUTION REPLAY PAYLOAD:" in str(finding.get("evidence") or "")
+
 
 #: A21 D5 (+D6): the pinned twin set (BYTE-EXACT — ADJ-2). The merge fires ONLY
 #: for these ids AND ONLY when >= 2 distinct sites carry a renderable 'found'
@@ -1630,6 +1770,9 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
         "",
     ]
     lines += [f"- {u}" for u in (f.get("references") or "").split("; ") if u.strip()]
+    # A22 D2: the per-check_id justification bullet (absent for every
+    # other finding — the 4 A21 unchanged reports stay byte-identical).
+    dedup_just = _DEDUP_JUSTIFICATION.get(str(f.get("check_id") or ""))
     lines += [
         "",
         "## Deduplication",
@@ -1638,10 +1781,14 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
         "separately and are not part of this vulnerability report.",
         f"- This finding is not a re-report of a configuration weakness: "
         f"it is {claims['dedup']}",
+        *([f"- {dedup_just}"] if dedup_just else []),
         "",
         "## 6. Disclosure Note",
         "",
         claims["disclosure"],
+        # A22 D3: the beacon KNOWN LIMITATION paragraph (evidence-driven
+        # gate — precision over recall; absent for every other finding).
+        *(["", _D3_DISCLOSURE_NOTE] if _d3_gate(f) else []),
         "",
         f"_Report generated {generated} {IDENTITY_FOOTER}_",
         "",
@@ -1809,6 +1956,14 @@ def _html(site: dict, day: str, generated: str, f: dict) -> str:
 
     site_url = str(site.get("url") or "")
     steps = _steps_dual(site_url, f, sessions) if dual else _steps(site_url, f, poc)
+    # A22 D2/D3: the rendered addenda (empty strings keep the A21 html
+    # byte-identical for every finding outside the gates — the trailing
+    # newline is part of the ON-gate value so the template line stays
+    # self-contained).
+    dedup_just_li = (
+        f"<li>{_e(_DEDUP_JUSTIFICATION[str(f.get('check_id') or '')])}</li>\n"
+        if str(f.get("check_id") or "") in _DEDUP_JUSTIFICATION else "")
+    d3_p = (f"<p>{_e(_D3_DISCLOSURE_NOTE)}</p>\n" if _d3_gate(f) else "")
     poc_section = _poc_section_html(f, sessions)
     # A16 Scope 5: class evidence rendered verbatim in <pre> for A16
     # categories only (never a literal ``` fence — the captured evidence
@@ -1893,10 +2048,10 @@ font-size:12px;color:#6b7280}}
 <ul>
 <li>Configuration findings (security headers, CSP, TLS) are reported separately and are not part of this vulnerability report.</li>
 <li>This finding is not a re-report of a configuration weakness: it is {_e(claims['dedup'])}</li>
-</ul>
+{dedup_just_li}</ul>
 <h2>6. Disclosure Note</h2>
 <p>{_e(claims['disclosure'])}</p>
-<div class="foot">Report generated {_e(generated)} {IDENTITY_FOOTER}</div>
+{d3_p}<div class="foot">Report generated {_e(generated)} {IDENTITY_FOOTER}</div>
 </body></html>"""
     return h
 
@@ -2208,6 +2363,9 @@ def _md_merged(instances: list[tuple[dict, dict]], day: str,
     ]
     lines += [f"- {u}" for u in (f0.get("references") or "").split("; ")
               if u.strip()]
+    # A22 D2: the per-check_id justification bullet (gate on the first
+    # instance's stored check_id — both merged twin spellings pick it up).
+    dedup_just = _DEDUP_JUSTIFICATION.get(str(f0.get("check_id") or ""))
     lines += [
         "",
         "## Deduplication",
@@ -2216,10 +2374,14 @@ def _md_merged(instances: list[tuple[dict, dict]], day: str,
         "separately and are not part of this vulnerability report.",
         f"- This finding is not a re-report of a configuration weakness: "
         f"it is {_claims(f0, _parse_sessions(f0.get('evidence') or ''))['dedup']}",
+        *([f"- {dedup_just}"] if dedup_just else []),
         "",
         "## 6. Disclosure Note",
         "",
         _claims(f0, _parse_sessions(f0.get('evidence') or ''))["disclosure"],
+        # A22 D3: the beacon KNOWN LIMITATION paragraph (evidence-driven
+        # gate on the FIRST instance's evidence — ADJ-3).
+        *(["", _D3_DISCLOSURE_NOTE] if _d3_gate(f0) else []),
         "",
         f"_Report generated {generated} {IDENTITY_FOOTER}_",
         "",
@@ -2384,9 +2546,12 @@ def _html_merged(instances: list[tuple[dict, dict]], day: str,
         "<ul>\n"
         "<li>Configuration findings (security headers, CSP, TLS) are reported separately and are not part of this vulnerability report.</li>\n"
         + f"<li>This finding is not a re-report of a configuration weakness: it is {_e(claims['dedup'])}</li>\n"
-        "</ul>\n"
+        + (f"<li>{_e(_DEDUP_JUSTIFICATION[str(f0.get('check_id') or '')])}</li>\n"
+           if str(f0.get("check_id") or "") in _DEDUP_JUSTIFICATION else "")
+        + "</ul>\n"
         "<h2>6. Disclosure Note</h2>\n"
         + f"<p>{_e(claims['disclosure'])}</p>\n"
+        + (f"<p>{_e(_D3_DISCLOSURE_NOTE)}</p>\n" if _d3_gate(f0) else "")
         + f"<div class=\"foot\">Report generated {_e(generated)} {IDENTITY_FOOTER}</div>\n"
         "</body></html>"
     )
@@ -2551,6 +2716,9 @@ def _summary_md(day: str, generated: str, rows: list[dict]) -> str:
         "no physical testing.",
         "- Store-dependent snippets (e.g. the jsonxss view snippet) "
         "reflect the comment-store contents at render time.",
+        # A22 D3.1: the beacon 18199 KNOWN LIMITATION (documented, not
+        # fixed — the A19 frozen beacon pin stays).
+        f"- {_D3_SUMMARY_BULLET}",
         "",
         "## Disclosure Policy",
         "",
@@ -2628,7 +2796,8 @@ def _summary_html(day: str, generated: str, rows: list[dict]) -> str:
         "<li>Ephemeral canaries: the SSRF canary and the XSS beacon exist only for the duration of their replay blocks; the loopback ports close automatically.</li>\n"
         "<li>Scope is limited to the declared in-scope targets and their named endpoints; no out-of-scope hosts, no social-engineering, no physical testing.</li>\n"
         "<li>Store-dependent snippets (e.g. the jsonxss view snippet) reflect the comment-store contents at render time.</li>\n"
-        "</ul>\n"
+        + f"<li>{_e(_D3_SUMMARY_BULLET)}</li>\n"
+        + "</ul>\n"
         "<h2>Disclosure Policy</h2>\n"
         "<p>Findings are prepared for the program owner's triage. The reports are self-contained: every claim is backed by verbatim captured evidence and an operator-run replay block. No third-party disclosure is made; the operator retains disclosure control.</p>\n"
         f"<div class=\"foot\">Report generated {_e(generated)} {IDENTITY_FOOTER}</div>\n"
