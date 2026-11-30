@@ -45,7 +45,7 @@ Target → Detection (14 modules) → Escalation (UNION SELECT, full only) → R
 | **Escalation** | CANARY probe (DB-computed, echo-proof) → UNION SELECT data extraction | `full` permission only, read-only, no writes, no stacked queries |
 | **Report** | CVSS 3.1 vector, verbatim evidence (§3.5), business impact, remediation + code | Evidence-gated — no finding without proof |
 
-![CVE Hunter live scan flow](docs/cve-hunter-flow.gif)
+![CVE Hunter live scan flow](docs/cve-hunter-flow-animated.svg)
 
 ## Modules
 
