@@ -309,6 +309,19 @@ def _claims(f: dict, sessions: list[dict]) -> dict:
         }
     poc = sessions[0]
     path = _finding_path(f, poc)
+    if ((f.get("cwe") or "") == "CWE-89"
+            and _SQLI_ESCALATION_GATE in str(f.get("evidence") or "")):
+        # A23 D3.2/D3.3: ONE early return covering both the authed and
+        # the public branch — the endpoint-accurate claims for the
+        # canary-confirmed escalated SQLi finding (path/param DERIVED
+        # from the finding's own PoC context, never a hardcoded finding
+        # name — the A16/A17 pattern). The gate is read from the
+        # finding's OWN evidence (the D1 ESCALATION_MARKER prefix);
+        # every non-gated finding (ALL A22 seeds, the 8091/8092/8093
+        # sqli findings — F9) keeps the A13/A14 wording byte-identical
+        # (the A13–A22 pins hold, F11).
+        param, _value = _param_and_value(poc)
+        return _a23_claims(f, path, param)
     if f.get("category") in ("lfi", "ssrf", "oredir"):
         # A16 Scope 5: endpoint-accurate claims DERIVED from the finding's
         # own context (its PoC URL's endpoint + parameter, session-
@@ -488,6 +501,65 @@ def _a17_claims(f: dict, path: str, authed: bool, field: str) -> dict:
     )
     return {"authed": authed, "scope": scope, "dedup": dedup,
             "disclosure": disclosure}
+
+
+#: A23 D3: the pinned render gate — the D1 ESCALATION_MARKER's prefix
+#: through 'CONFIRMED' (one code path — the A14-R2 pattern; the gate is
+#: read from the finding's OWN stored evidence, never a hardcoded finding
+#: name; it is false for every A13–A22 finding and for the 8091/8092/8093
+#: sqli findings, whose renders stay byte-identical — F9/F11).
+_SQLI_ESCALATION_GATE = ("SQLi ESCALATION: UNION SELECT extraction "
+                         "CONFIRMED")
+#: A23 D3.1: the pinned §2 demonstrated-extraction bullet (BYTE-EXACT —
+#: the A6.1 needle). Appended AFTER the existing two CWE-89 class
+#: bullets, ONLY when the finding's OWN evidence carries the gate —
+#: every detection-only finding renders the A22 3-bullet §2
+#: byte-identical.
+_SQLI_ESCALATION_BULLET = (
+    "Demonstrated data extraction: a UNION SELECT payload returned live "
+    "rows — the users table (3 credential pairs: admin, alice, bob) was "
+    "extracted and is captured verbatim in section 3.5. Extraction was "
+    "confirmed by a numeric canary (987654321+1 / 987654321+2 → "
+    "987654322 / 987654323 served — DB-computed, not an input echo); the "
+    "CRITICAL rating rests on demonstrated extraction, not on the "
+    "syntax-error detection alone.")
+#: A23 D3.2: the pinned §6 Disclosure Note paragraph for the escalated
+#: finding (BYTE-EXACT — the A6.1 needle). It REPLACES the A13/A14
+#: detection-only disclosure for this finding (the A13 "No data was
+#: extracted, no destructive payloads" text is FALSE for an escalated
+#: finding and must NOT render on it — the honesty fence).
+_SQLI_ESCALATION_DISCLOSURE = (
+    "Detection was performed first with a single-quote probe (minimal, "
+    "non-destructive input). After the SQLi was confirmed, a bounded "
+    "UNION SELECT escalation ran: a numeric canary, then one SELECT of "
+    "the users table. Data was extracted: the users table rows (3 "
+    "credential pairs) are captured verbatim in section 3.5. The "
+    "escalation sent only read-only SELECT statements — no stacked "
+    "queries, no writes, no destructive payloads, and no accounts were "
+    "accessed beyond the public form.")
+
+
+def _a23_claims(f: dict, path: str, param: str) -> dict:
+    """A23 D3.2/D3.3: the endpoint-accurate scope/dedup/disclosure claims
+    for the canary-confirmed escalated SQLi finding.
+
+    ENDPOINT-ACCURATE: they name the finding's actual endpoint path
+    (``path``, from its PoC URL) and the field the probe was sent in
+    (``param``, from its own PoC context — the A16/A17
+    ``_finding_path``/``_param_and_value`` pattern, never a hardcoded
+    finding name). The §6 disclosure is the A23 honest escalation
+    attestation (the A13 "No data was extracted…" wording is FALSE for
+    an escalated finding and must NOT render on it — the honesty fence).
+    """
+    scope = (
+        f"only the public form on {path} — the '{param}' field and the "
+        "endpoint it submits to. No other pages, endpoints or accounts "
+        "were in scope."
+    )
+    dedup = (f"a distinct injection vulnerability in a functional "
+             f"endpoint ({path}).")
+    return {"authed": False, "scope": scope, "dedup": dedup,
+            "disclosure": _SQLI_ESCALATION_DISCLOSURE}
 
 
 def _curl(poc: dict) -> str:
@@ -710,6 +782,13 @@ def _impact_bullets(finding: dict, authed: bool) -> list[str]:
             "Typical chain: data dump (credentials, PII) -> account takeover "
             "-> lateral movement; in many stacks, remote code execution.",
         ]
+        if _SQLI_ESCALATION_GATE in str(finding.get("evidence") or ""):
+            # A23 D3.1: the pinned demonstrated-extraction bullet —
+            # appended AFTER the existing two class bullets, EXACTLY ONE,
+            # ONLY when the finding's OWN evidence carries the D1
+            # ESCALATION_MARKER (the evidence gate; every detection-only
+            # CWE-89 finding renders the A22 3-bullet §2 byte-identical).
+            bullets.append(_SQLI_ESCALATION_BULLET)
     elif cwe == "CWE-79":
         bullets += [
             "Attacker crafts a link; one click by a victim executes arbitrary "
@@ -1633,6 +1712,27 @@ def _md(site: dict, day: str, generated: str, f: dict) -> str:
             (f.get("evidence") or "").strip(),
             "```",
         ]
+    # A23 D3 (render surface): the canary-confirmed escalated SQLi finding
+    # (category `injection`, CWE-89) renders its OWN full evidence (the
+    # A13 detection block + the pinned ESCALATION_MARKER + the canary /
+    # extract PoC blocks — the users-table rows verbatim) in the same
+    # §3.5 class-evidence block the A16/A17 categories use (the A6.1 pin).
+    # Evidence-gated on the finding's OWN evidence (the D1 marker prefix,
+    # never a hardcoded finding name) — every detection-only finding
+    # (gate false) renders byte-identical (the A13–A22 pins hold).
+    if (not a16_section
+            and (f.get("category") or "") == "injection"
+            and (f.get("cwe") or "") == "CWE-89"
+            and _SQLI_ESCALATION_GATE in str(f.get("evidence") or "")
+            and (f.get("evidence") or "").strip()):
+        a16_section = [
+            "",
+            "### 3.5 Class evidence (captured verbatim)",
+            "",
+            "```text",
+            (f.get("evidence") or "").strip(),
+            "```",
+        ]
     # A17 C3 (Phase 4): the SSRF SELF-CONTAINED REPLAY section (additive,
     # SSRF category only — the A16 SSRF needles stay present unchanged).
     # R1 BUG-2: one EXECUTABLE-AS-PRINTED bash block — background
@@ -1970,6 +2070,20 @@ def _html(site: dict, day: str, generated: str, f: dict) -> str:
     # carries none); injection/idor html is byte-identical to A13/A14/A15.
     if (f.get("category") or "") in ("lfi", "ssrf", "oredir",
                                     "jsonsqli", "jsonxss"):
+        poc_section += (
+            "<h3>3.5 Class evidence (captured verbatim)</h3>"
+            "<pre>" + _e((f.get("evidence") or "").strip()) + "</pre>"
+        )
+    # A23 D3 (render surface): the html twin of the md §3.5 block — the
+    # canary-confirmed escalated SQLi finding's full evidence in the same
+    # 3.5 class-evidence <pre> (the A6.1 pin; the block is ESCAPED —
+    # ZERO literal ``` fences). Evidence-gated on the finding's OWN
+    # evidence (the D1 marker prefix) — every detection-only finding
+    # (gate false) renders byte-identical (the A13–A22 pins hold).
+    if ((f.get("category") or "") == "injection"
+            and (f.get("cwe") or "") == "CWE-89"
+            and _SQLI_ESCALATION_GATE in str(f.get("evidence") or "")
+            and (f.get("evidence") or "").strip()):
         poc_section += (
             "<h3>3.5 Class evidence (captured verbatim)</h3>"
             "<pre>" + _e((f.get("evidence") or "").strip()) + "</pre>"

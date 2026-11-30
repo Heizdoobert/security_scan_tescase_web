@@ -271,7 +271,7 @@ def test_xss_remediation_code_example_in_md_and_html(home, monkeypatch):
 
     monkeypatch.setattr(injection, "_probe_once", fake_probe_sql)
     f2, n2 = injection._detect_sql_i(cand, [])
-    assert f2 is not None and n2 == 2
+    assert f2 is not None and n2 == 3
     assert "cur.execute" in f2["remediation"]
     conn = db.connect()
     try:
