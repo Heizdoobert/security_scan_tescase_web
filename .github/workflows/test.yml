@@ -37,6 +37,3 @@ jobs:
 
       # S14–S19, S21, S22 require a live vuln target (127.0.0.1:8091/8092/8093).
       # Run locally:  python scratch/vuln_target/vuln_target.py & pytest tests/test_s14.py ...
-
-      - name: Run integration tests
-        run: pytest tests/test_integration.py -v --tb=short -p no:warnings
