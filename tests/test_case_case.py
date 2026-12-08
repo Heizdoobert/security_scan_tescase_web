@@ -90,3 +90,30 @@ def test_symlink_and_nonregular_storage_rejected(monkeypatch, tmp_path) -> None:
     (tmp_path / "linked").symlink_to(root, target_is_directory=True)
     with pytest.raises(SystemExit):
         run_case(["list"])
+
+
+def test_case_evidence_upgrade_and_private_export(monkeypatch, tmp_path, capsys) -> None:
+    root = tmp_path / "store"
+    monkeypatch.setenv("WEBSEC_CASE_HOME", str(root))
+    run_case(["new", "example"])
+    case = json.loads(capsys.readouterr().out)
+    original = tmp_path / "input.log"
+    original.write_bytes(b"binary\x00\xff\n")
+    run_case(["evidence", "add", case["id"], str(original), "--kind", "log", "--source",
+              "fixture", "--author", "analyst", "--observed-at", "2026-12-01T12:30:00Z"])
+    observation = json.loads(capsys.readouterr().out)
+    backups = list(root.glob("cases-v1-*.db"))
+    assert len(backups) == 1
+    with sqlite3.connect(backups[0]) as backup:
+        assert backup.execute("PRAGMA user_version").fetchone() == (1,)
+        assert backup.execute("SELECT id FROM casefile").fetchone() == (case["id"],)
+        assert not backup.execute("SELECT name FROM sqlite_master WHERE name='artifact'").fetchall()
+    output = tmp_path / "copy.log"
+    command = ["evidence", "read", case["id"], observation["id"], "--output", str(output)]
+    run_case(command)
+    assert output.read_bytes() == original.read_bytes()
+    assert output.stat().st_mode & 0o077 == 0
+    output.write_bytes(b"existing")
+    with pytest.raises(SystemExit):
+        run_case(command)
+    assert output.read_bytes() == b"existing"
