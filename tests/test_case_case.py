@@ -1,12 +1,15 @@
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
 from websec_test.case_cli import run_case
 
 
-def test_explicit_new_and_reopen(monkeypatch, tmp_path, capsys):
+def test_explicit_new_and_reopen(monkeypatch, tmp_path, capsys) -> None:
     monkeypatch.setenv("WEBSEC_CASE_HOME", str(tmp_path))
     run_case(["list"])
     assert json.loads(capsys.readouterr().out) == []
@@ -24,12 +27,66 @@ def test_explicit_new_and_reopen(monkeypatch, tmp_path, capsys):
         assert db.execute("SELECT count(*) FROM revision").fetchone() == (2,)
 
 
-def test_unknown_schema_kept(monkeypatch, tmp_path):
+def test_unknown_schema_kept(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("WEBSEC_CASE_HOME", str(tmp_path))
     with sqlite3.connect(tmp_path / "cases.db") as db:
         db.execute("PRAGMA user_version=9")
+    (tmp_path / "cases.db").chmod(0o600)
     with pytest.raises(SystemExit):
         run_case(["new", "demo"])
     with sqlite3.connect(tmp_path / "cases.db") as db:
         assert db.execute("PRAGMA user_version").fetchone() == (9,)
         assert not db.execute("SELECT * FROM sqlite_master").fetchall()
+
+
+def test_case_reopens_in_new_process(tmp_path) -> None:
+    env = {**os.environ, "WEBSEC_CASE_HOME": str(tmp_path)}
+    command = [sys.executable, "-m", "websec_test", "case"]
+    created = subprocess.run(command + ["new", "demo"], env=env, capture_output=True,
+                             text=True, check=True)
+    case = json.loads(created.stdout)
+    reopened = subprocess.run(command + ["show", case["id"]], env=env,
+                             capture_output=True, text=True, check=True)
+    assert json.loads(reopened.stdout) == case
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_shared_existing_storage_rejected_on_new_and_read(monkeypatch, tmp_path, capsys) -> None:
+    monkeypatch.setenv("WEBSEC_CASE_HOME", str(tmp_path))
+    run_case(["new", "private"])
+    case = json.loads(capsys.readouterr().out)
+    db_path = tmp_path / "cases.db"
+    db_path.chmod(0o644)
+    for action in (["new", "secret"], ["show", case["id"]], ["list"]):
+        with pytest.raises(SystemExit) as error:
+            run_case(action)
+        assert error.value.code == 1
+    assert sqlite3.connect(db_path).execute("SELECT count(*) FROM casefile").fetchone() == (1,)
+    db_path.chmod(0o600)
+    tmp_path.chmod(0o755)
+    with pytest.raises(SystemExit):
+        run_case(["list"])
+
+
+def test_symlink_and_nonregular_storage_rejected(monkeypatch, tmp_path) -> None:
+    root = tmp_path / "private"
+    root.mkdir(mode=0o700)
+    db_path = root / "cases.db"
+    db_path.mkdir()
+    monkeypatch.setenv("WEBSEC_CASE_HOME", str(root))
+    with pytest.raises(SystemExit):
+        run_case(["list"])
+    db_path.rmdir()
+    target = tmp_path / "outside.db"
+    target.touch(mode=0o600)
+    try:
+        db_path.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(SystemExit):
+        run_case(["new", "demo"])
+    assert target.stat().st_size == 0
+    monkeypatch.setenv("WEBSEC_CASE_HOME", str(tmp_path / "linked"))
+    (tmp_path / "linked").symlink_to(root, target_is_directory=True)
+    with pytest.raises(SystemExit):
+        run_case(["list"])
