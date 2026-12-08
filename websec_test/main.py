@@ -20,7 +20,8 @@ ALL_MODULES = sorted(set(ALL_MODULES) | set(SHORT_NAME_MAP.keys()))
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="Web Security Testing CLI — automated security checks for web applications"
+        description="Web Security Testing CLI — automated security checks for web applications",
+        epilog="Manage local case files with websec-test case --help."
     )
     parser.add_argument("--target", help="Target URL (e.g. http://localhost:8080/app)")
     parser.add_argument("--auth", help="Credentials in user:pass format for authenticated tests")
@@ -244,6 +245,9 @@ def run_secops(project_path: str):
 
 
 def main():
+    if sys.argv[1:2] == ["case"]:
+        from websec_test.case_cli import run_case
+        return run_case(sys.argv[2:])
     args = parse_args()
     if args.secops is not None:
         run_secops(args.secops)
