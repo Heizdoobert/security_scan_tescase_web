@@ -59,3 +59,7 @@ reports/qa/
 thoughts/
 Danh_Sach_Testcase_SQL_Injection.xlsx
 headers.txt
+
+# Agent System local state (not for VCS)
+.agent/memory.db
+.agent/memory.db-*
