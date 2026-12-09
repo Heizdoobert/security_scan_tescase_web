@@ -31,17 +31,15 @@ def _evidence_command(db: sqlite3.Connection, path: Path, version: int,
     if not db.execute("SELECT 1 FROM casefile WHERE id=?", (args.case_id,)).fetchone():
         parser.error("case not found")
     if args.operation == "add":
-        if version == 1:
-            from websec_test.store import upgrade_evidence_schema
-            upgrade_evidence_schema(db, path)
-            db.commit()
-            db.execute("BEGIN IMMEDIATE")
         fd = os.open(args.file, os.O_RDONLY | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 parser.error("evidence input must be a regular file")
-            return add_artifact(db, args.case_id, stream, args.kind, args.source,
+            item = add_artifact(db, args.case_id, stream, args.kind, args.source,
                                 args.author, args.observed_at)
+            from websec_test.review import propose_artifact
+            item["proposal_id"] = propose_artifact(db, args.case_id, item["id"])["id"]
+            return item
     if version == 1:
         parser.error("artifact not found")
     try:
@@ -78,6 +76,16 @@ def run_case(argv: Sequence[str]) -> None:
         sub.add_argument("artifact_id")
         if operation == "read":
             sub.add_argument("--output", type=Path, required=True)
+    review = commands.add_parser("review", help="Preview and decide pending changes")
+    review_actions = review.add_subparsers(dest="operation", required=True)
+    for operation in ("list", "diff", "accept", "reject", "history"):
+        sub = review_actions.add_parser(operation)
+        sub.add_argument("case_id")
+        if operation in ("diff", "accept", "reject"):
+            sub.add_argument("proposal_id")
+        if operation in ("accept", "reject"):
+            sub.add_argument("--token", required=True, help="Token from the diff you reviewed")
+            sub.add_argument("--reason", required=True)
     args = parser.parse_args(argv)
     if args.action == "new" and not args.target.strip():
         parser.error("target must contain a label")
@@ -113,7 +121,7 @@ def run_case(argv: Sequence[str]) -> None:
             _check_private_path(path, directory=False)
 
         adding_evidence = args.action == "evidence" and args.operation == "add"
-        mode = "rw" if args.action == "new" or adding_evidence else "ro"
+        mode = "rw" if args.action in ("new", "review") or adding_evidence else "ro"
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
@@ -132,10 +140,38 @@ def run_case(argv: Sequence[str]) -> None:
                         id TEXT PRIMARY KEY, case_id TEXT NOT NULL REFERENCES casefile(id),
                         created_at TEXT NOT NULL, UNIQUE(case_id, id))""")
                     db.execute("PRAGMA user_version=1")
-                elif version not in (1, 2):
+                elif version not in (1, 2, 3):
                     parser.error(f"unsupported case database schema {version}")
 
-                if args.action == "evidence":
+                if adding_evidence or args.action == "review":
+                    if not db.execute("SELECT 1 FROM casefile WHERE id=?", (args.case_id,)).fetchone():
+                        parser.error("case not found")
+                    from websec_test.store import upgrade_evidence_schema, upgrade_review_schema
+                    if version == 1:
+                        upgrade_evidence_schema(db, path)
+                        db.commit()
+                        db.execute("BEGIN IMMEDIATE")
+                        version = db.execute("PRAGMA user_version").fetchone()[0]
+                    if version == 2:
+                        upgrade_review_schema(db, path)
+                        db.commit()
+                        db.execute("BEGIN IMMEDIATE")
+                        version = db.execute("PRAGMA user_version").fetchone()[0]
+
+                if args.action == "review":
+                    from websec_test import review
+                    if args.operation == "list":
+                        result = review.list_proposals(db, args.case_id)
+                    elif args.operation == "diff":
+                        result = review.preview(db, args.case_id, args.proposal_id)
+                    elif args.operation == "history":
+                        result = [dict(row) for row in db.execute(
+                            "SELECT * FROM revision WHERE case_id=? ORDER BY created_at, id",
+                            (args.case_id,))]
+                    else:
+                        result = review.decide(db, args.case_id, args.proposal_id, args.token,
+                                               args.operation == "accept", args.reason)
+                elif args.action == "evidence":
                     result = _evidence_command(db, path, version, args, parser)
                 elif args.action == "list":
                     rows = db.execute("SELECT * FROM casefile ORDER BY opened_at, id")

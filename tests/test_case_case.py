@@ -117,3 +117,58 @@ def test_case_evidence_upgrade_and_private_export(monkeypatch, tmp_path, capsys)
     with pytest.raises(SystemExit):
         run_case(command)
     assert output.read_bytes() == b"existing"
+
+
+def test_review_cli_rejects_stale_preview(tmp_path) -> None:
+    env = {**os.environ, "WEBSEC_CASE_HOME": str(tmp_path / "private")}
+
+    def command(*args: str) -> dict:
+        result = subprocess.run([sys.executable, "-m", "websec_test", "case", *args],
+                                env=env, capture_output=True, text=True, check=True)
+        return json.loads(result.stdout)
+
+    case = command("new", "review")
+    evidence = tmp_path / "log"
+    evidence.write_bytes(b"review evidence")
+    item = command("evidence", "add", case["id"], str(evidence),
+                   "--kind", "log", "--source", "fixture", "--author", "reviewer")
+    first = command("review", "diff", case["id"], item["proposal_id"])
+    second = command("review", "diff", case["id"], item["proposal_id"])
+    command("review", "accept", case["id"], item["proposal_id"],
+            "--token", first["review_token"], "--reason", "checked")
+    stale = subprocess.run([sys.executable, "-m", "websec_test", "case", "review", "accept",
+                            case["id"], item["proposal_id"], "--token", second["review_token"],
+                            "--reason", "checked"], env=env, capture_output=True, text=True)
+    assert stale.returncode != 0
+    assert command("show", case["id"])["head_revision_id"] != case["head_revision_id"]
+    history = command("review", "history", case["id"])
+    assert len(history) == 2
+
+
+def test_legacy_v2_artifacts_queued_once(monkeypatch, tmp_path, capsys) -> None:
+    from io import BytesIO
+    from websec_test.artifacts import add_artifact
+    from websec_test.store import upgrade_evidence_schema
+
+    root = tmp_path / "store"
+    monkeypatch.setenv("WEBSEC_CASE_HOME", str(root))
+    run_case(["new", "legacy"])
+    case = json.loads(capsys.readouterr().out)
+    path = root / "cases.db"
+    with sqlite3.connect(path) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE")
+        upgrade_evidence_schema(db, path)
+        add_artifact(db, case["id"], BytesIO(b"old"), "log", "legacy", "reviewer", None)
+    for _ in range(2):
+        run_case(["review", "list", case["id"]])
+        assert len(json.loads(capsys.readouterr().out)) == 1
+    run_case(["show", case["id"]])
+    assert json.loads(capsys.readouterr().out)["head_revision_id"] == case["head_revision_id"]
+    backups = list(root.glob("cases-v2-*.db"))
+    assert len(backups) == 1
+    with sqlite3.connect(backups[0]) as backup:
+        assert backup.execute("PRAGMA user_version").fetchone() == (2,)
+        assert backup.execute("SELECT count(*) FROM artifact").fetchone() == (1,)
+        assert not backup.execute("SELECT name FROM sqlite_master WHERE name='proposal'").fetchall()

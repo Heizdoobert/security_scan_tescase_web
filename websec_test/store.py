@@ -4,29 +4,42 @@ from pathlib import Path
 import sqlite3
 import tempfile
 
+from typing import Callable
+
 from websec_test.artifacts import create_schema
 
 
 def upgrade_evidence_schema(db: sqlite3.Connection, path: Path) -> None:
     """Caller holds BEGIN IMMEDIATE. Keep a private, verified v1 recovery copy."""
+    _upgrade(db, path, create_schema, 1, 2)
+
+
+def upgrade_review_schema(db: sqlite3.Connection, path: Path) -> None:
+    from websec_test.review import create_schema as create_review_schema
+    _upgrade(db, path, create_review_schema, 2, 3)
+
+
+def _upgrade(db: sqlite3.Connection, path: Path, migrate: Callable, old: int, new: int) -> None:
+    """Trial the upgrade in a recovery snapshot before changing the live DB."""
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".backup-", delete=False) as tmp:
         backup = Path(tmp.name)
     try:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as src:
             with closing(sqlite3.connect(backup)) as snapshot:
+                snapshot.row_factory = sqlite3.Row
                 src.backup(snapshot)
                 if snapshot.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise sqlite3.DatabaseError("case snapshot failed integrity check")
                 # Exercise the migration on the snapshot, retaining its original schema.
                 snapshot.execute("PRAGMA foreign_keys=ON")
                 snapshot.execute("BEGIN")
-                create_schema(snapshot)
+                migrate(snapshot)
                 if snapshot.execute("PRAGMA foreign_key_check").fetchone():
                     raise sqlite3.DatabaseError("case snapshot failed foreign key check")
                 snapshot.rollback()
         # Retain older backups when a user has restored and upgraded more than once.
-        backup.rename(backup.with_name("cases-v1-" + backup.name[len(".backup-"):] + ".db"))
-        create_schema(db)
-        db.execute("PRAGMA user_version=2")
+        backup.rename(backup.with_name(f"cases-v{old}-" + backup.name[len(".backup-"):] + ".db"))
+        migrate(db)
+        db.execute(f"PRAGMA user_version={new}")
     finally:
         backup.unlink(missing_ok=True)

@@ -41,6 +41,9 @@ thoughts/
 .superpowers/
 references/
 docs/*
+!docs/SRS.md
+!docs/ARCHITECTURE.md
+!docs/DATABASE_DESIGN.md
 !docs/cve_hunter/
 !docs/cve-hunter-flow.svg
 !docs/cve-hunter-flow.gif
