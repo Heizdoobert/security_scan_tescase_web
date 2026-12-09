@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -13,6 +14,7 @@ from uuid import uuid4
 
 from websec_test import websec_import
 from websec_test.hunter_import import HunterSourceError
+from websec_test.watcher import WatcherServiceError
 
 
 def _check_private_path(path: Path, *, directory: bool) -> None:
@@ -25,6 +27,34 @@ def _check_private_path(path: Path, *, directory: bool) -> None:
         raise PermissionError("private case storage checks require POSIX permissions")
     if info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise PermissionError(f"case storage must be private: {path}")
+
+
+def _watcher_service_command(args, parser) -> None:
+    """Install or remove the systemd user unit, validating inputs first."""
+    from websec_test import hunter_import, watcher
+
+    if args.action == "watcher-install":
+        try:
+            hunter_import.validate_source(args.hunter_db)
+        except HunterSourceError as error:
+            parser.exit(1, f"hunter source: {error}\n")
+        root = Path(os.environ.get("WEBSEC_CASE_HOME") or Path.home() / ".websec-test")
+        db_path = root / "cases.db"
+        try:
+            with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro",
+                                         uri=True)) as ro:
+                if not ro.execute("SELECT 1 FROM casefile WHERE id=?",
+                                  (args.case_id,)).fetchone():
+                    parser.error("case not found")
+        except sqlite3.Error:
+            parser.error("case not found")
+    try:
+        result = watcher.service_command(args.action, args.case_id,
+                                         hunter_path=getattr(args, "hunter_db", None),
+                                         interval=getattr(args, "interval", 120.0))
+    except WatcherServiceError as error:
+        parser.exit(1, f"watcher service: {error}\n")
+    print(json.dumps(result, ensure_ascii=False))
 
 
 def _evidence_command(db: sqlite3.Connection, path: Path, version: int,
@@ -96,9 +126,35 @@ def run_case(argv: Sequence[str]) -> None:
     hunter = commands.add_parser("hunter-sync", help="Reconcile a CVE Hunter source DB")
     hunter.add_argument("case_id")
     hunter.add_argument("hunter_db", type=Path)
+    watcher_run = commands.add_parser("watcher-run",
+                                      help="Tick a Hunter source into the case queue (service loop)")
+    watcher_run.add_argument("case_id")
+    watcher_run.add_argument("hunter_db", type=Path)
+    watcher_run.add_argument("--interval", type=float, default=120.0,
+                             help="Seconds between ticks (default 120)")
+    watcher_run.add_argument("--once", action="store_true",
+                             help="Run one tick and exit")
+    watcher_status = commands.add_parser("watcher-status",
+                                         help="Show watcher last success and lag warning")
+    watcher_status.add_argument("case_id")
+    watcher_install = commands.add_parser("watcher-install",
+                                          help="Install the systemd user service for a case")
+    watcher_install.add_argument("case_id")
+    watcher_install.add_argument("hunter_db", type=Path)
+    watcher_install.add_argument("--interval", type=float, default=120.0,
+                                 help="Seconds between ticks (default 120)")
+    watcher_uninstall = commands.add_parser("watcher-uninstall",
+                                            help="Remove the systemd user service for a case")
+    watcher_uninstall.add_argument("case_id")
     args = parser.parse_args(argv)
     if args.action == "new" and not args.target.strip():
         parser.error("target must contain a label")
+    if args.action in ("watcher-run", "watcher-install") and not (
+            args.interval > 0 and math.isfinite(args.interval)):
+        parser.error("--interval must be a positive number of seconds")
+    if args.action in ("watcher-install", "watcher-uninstall"):
+        _watcher_service_command(args, parser)
+        return
 
     root = Path(os.environ.get("WEBSEC_CASE_HOME") or Path.home() / ".websec-test")
     path = root / "cases.db"
@@ -132,7 +188,8 @@ def run_case(argv: Sequence[str]) -> None:
 
         adding_evidence = args.action == "evidence" and args.operation == "add"
         importing_report = args.action == "import"
-        mode = "rw" if args.action in ("new", "review", "import", "hunter-sync") or adding_evidence else "ro"
+        mode = "rw" if args.action in ("new", "review", "import", "hunter-sync",
+                                       "watcher-run") or adding_evidence else "ro"
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
@@ -151,13 +208,20 @@ def run_case(argv: Sequence[str]) -> None:
                         id TEXT PRIMARY KEY, case_id TEXT NOT NULL REFERENCES casefile(id),
                         created_at TEXT NOT NULL, UNIQUE(case_id, id))""")
                     db.execute("PRAGMA user_version=1")
-                elif version not in (1, 2, 3, 4, 5):
+                elif version not in (1, 2, 3, 4, 5, 6):
                     parser.error(f"unsupported case database schema {version}")
 
-                if adding_evidence or args.action in ("review", "import", "hunter-sync"):
+                if adding_evidence or args.action in ("review", "import", "hunter-sync",
+                                                      "watcher-run"):
                     if not db.execute("SELECT 1 FROM casefile WHERE id=?", (args.case_id,)).fetchone():
                         parser.error("case not found")
-                    if args.action == "hunter-sync":
+                    # Loop mode deliberately skips this pre-validation: a bad
+                    # source must become a recorded tick failure (visible in
+                    # watcher-status), not a process death before the loop
+                    # starts (a systemd restart storm with no recorded state).
+                    # Per-tick validation inside sync_hunter owns that decision.
+                    if args.action == "hunter-sync" or (
+                            args.action == "watcher-run" and args.once):
                         # Validate the source BEFORE migrating so a bad source
                         # cannot leave the live DB upgraded past its version.
                         from websec_test import hunter_import
@@ -165,7 +229,8 @@ def run_case(argv: Sequence[str]) -> None:
                     from websec_test.store import (upgrade_evidence_schema,
                                                    upgrade_hunter_schema,
                                                    upgrade_import_schema,
-                                                   upgrade_review_schema)
+                                                   upgrade_review_schema,
+                                                   upgrade_watcher_schema)
                     if version == 1:
                         upgrade_evidence_schema(db, path)
                         db.commit()
@@ -176,13 +241,19 @@ def run_case(argv: Sequence[str]) -> None:
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
-                    if version == 3 and args.action in ("import", "hunter-sync"):
+                    if version == 3 and args.action in ("import", "hunter-sync",
+                                                        "watcher-run"):
                         upgrade_import_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
-                    if version == 4 and args.action == "hunter-sync":
+                    if version == 4 and args.action in ("hunter-sync", "watcher-run"):
                         upgrade_hunter_schema(db, path)
+                        db.commit()
+                        db.execute("BEGIN IMMEDIATE")
+                        version = db.execute("PRAGMA user_version").fetchone()[0]
+                    if version == 5 and args.action == "watcher-run":
+                        upgrade_watcher_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -193,6 +264,21 @@ def run_case(argv: Sequence[str]) -> None:
                 elif args.action == "hunter-sync":
                     from websec_test import hunter_import
                     result = hunter_import.sync_hunter(db, args.case_id, args.hunter_db)
+                elif args.action == "watcher-run":
+                    from websec_test import watcher
+                    if args.once:
+                        result = watcher.sync_with_retry(db, args.case_id, args.hunter_db)
+                    else:
+                        stop = watcher.install_stop_signal()
+                        result = watcher.run_loop(db, args.case_id, args.hunter_db,
+                                                  interval=args.interval, stop=stop,
+                                                  sleep=stop.wait)
+                elif args.action == "watcher-status":
+                    from websec_test import watcher
+                    if not db.execute("SELECT 1 FROM casefile WHERE id=?",
+                                      (args.case_id,)).fetchone():
+                        parser.error("case not found")
+                    result = watcher.read_status(db, args.case_id)
                 elif args.action == "review":
                     from websec_test import review
                     if args.operation == "list":
