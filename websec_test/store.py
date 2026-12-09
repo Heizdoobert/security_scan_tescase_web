@@ -19,6 +19,11 @@ def upgrade_review_schema(db: sqlite3.Connection, path: Path) -> None:
     _upgrade(db, path, create_review_schema, 2, 3)
 
 
+def upgrade_import_schema(db: sqlite3.Connection, path: Path) -> None:
+    from websec_test.websec_import import create_schema as create_import_schema
+    _upgrade(db, path, create_import_schema, 3, 4)
+
+
 def _upgrade(db: sqlite3.Connection, path: Path, migrate: Callable, old: int, new: int) -> None:
     """Trial the upgrade in a recovery snapshot before changing the live DB."""
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".backup-", delete=False) as tmp:

@@ -172,3 +172,55 @@ def test_legacy_v2_artifacts_queued_once(monkeypatch, tmp_path, capsys) -> None:
         assert backup.execute("PRAGMA user_version").fetchone() == (2,)
         assert backup.execute("SELECT count(*) FROM artifact").fetchone() == (1,)
         assert not backup.execute("SELECT name FROM sqlite_master WHERE name='proposal'").fetchall()
+
+
+def test_cli_imports_current_and_legacy_reports(monkeypatch, tmp_path, capsys) -> None:
+    root = tmp_path / "store"
+    monkeypatch.setenv("WEBSEC_CASE_HOME", str(root))
+    run_case(["new", "report-case"])
+    case = json.loads(capsys.readouterr().out)
+
+    # Current-format report: 2 findings, only the fail one queues a proposal.
+    current = tmp_path / "current.json"
+    current.write_text(json.dumps({
+        "target": "https://shop.example.test",
+        "timestamp": "2026-12-08T07:30:00+00:00",
+        "results": [
+            {"module": "configuration", "test_name": "headers", "status": "pass",
+             "severity": "info", "endpoint": "/headers", "expected": "secure",
+             "actual": "HSTS present", "recommendation": ""},
+            {"module": "injection", "test_name": "sqli_login", "status": "fail",
+             "severity": "critical", "endpoint": "/login", "expected": "reject",
+             "actual": "error-based SQLi response", "recommendation": "use parameters"},
+        ],
+    }), encoding="utf-8")
+    run_case(["import", case["id"], str(current), "--author", "analyst"])
+    first = json.loads(capsys.readouterr().out)
+    assert len(first["finding_ids"]) == 2
+    assert len(first["proposal_ids"]) == 1
+    run_case(["import", case["id"], str(current), "--author", "analyst"])
+    second = json.loads(capsys.readouterr().out)
+    assert second["finding_ids"] == first["finding_ids"]
+    assert second["skipped"] == "duplicate"
+
+    # Legacy report missing most fields still imports and is flagged.
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps({
+        "target": "http://legacy.example.test",
+        "results": [{"test_name": "old_check", "status": "warn", "evidence": "string only"}],
+    }), encoding="utf-8")
+    run_case(["import", case["id"], str(legacy), "--author", "analyst"])
+    third = json.loads(capsys.readouterr().out)
+    assert len(third["finding_ids"]) == 1
+    assert len(third["proposal_ids"]) == 1
+    run_case(["review", "list", case["id"]])
+    pending = json.loads(capsys.readouterr().out)
+    assert len(pending) == 2
+    first_proposal = pending[0]
+    run_case(["review", "diff", case["id"], first_proposal["id"]])
+    preview = json.loads(capsys.readouterr().out)
+    run_case(["review", "accept", case["id"], first_proposal["id"],
+             "--token", preview["review_token"], "--reason", "checked"])
+    capsys.readouterr()  # clear the accept output
+    run_case(["show", case["id"]])
+    assert json.loads(capsys.readouterr().out)["head_revision_id"] != case["head_revision_id"]
