@@ -123,6 +123,49 @@ def run_case(argv: Sequence[str]) -> None:
     importer.add_argument("case_id")
     importer.add_argument("report", type=Path)
     importer.add_argument("--author", required=True)
+    footprint = commands.add_parser("footprint", help="Review the asset footprint")
+    fp_actions = footprint.add_subparsers(dest="operation", required=True)
+    fp_add = fp_actions.add_parser("add", help="Propose a footprint entry (add or change)")
+    fp_add.add_argument("case_id")
+    fp_add.add_argument("asset")
+    fp_add.add_argument("--tech", default="", help="Technology, e.g. nginx")
+    fp_add.add_argument("--version", default="", help="Version observed")
+    fp_add.add_argument("--observed-at",
+                        help="Known ISO 8601 observation time with timezone")
+    fp_add.add_argument("--source", required=True,
+                        help="Where the entry came from (hunter, report, note)")
+    fp_add.add_argument("--evidence",
+                        help="Artifact ID in this case grounding the entry")
+    fp_list = fp_actions.add_parser("list", help="Show the footprint and its gaps")
+    fp_list.add_argument("case_id")
+    for operation, help_text in (("diff", "Preview a pending change and get a token"),
+                                 ("accept", "Apply the previewed change"),
+                                 ("reject", "Decline the previewed change")):
+        sub = fp_actions.add_parser(operation, help=help_text)
+        sub.add_argument("case_id")
+        sub.add_argument("proposal_id")
+        if operation in ("accept", "reject"):
+            sub.add_argument("--token", required=True, help="Token from the diff you reviewed")
+            sub.add_argument("--reason", required=True)
+    plan = commands.add_parser("plan",
+                               help="Evaluation plan: questions, evidence, exit criteria")
+    plan_actions = plan.add_subparsers(dest="operation", required=True)
+    plan_propose = plan_actions.add_parser("propose", help="Create or replace the plan")
+    plan_propose.add_argument("case_id")
+    plan_propose.add_argument("--questions", required=True,
+                              help="Semicolon-separated questions to clarify")
+    plan_propose.add_argument("--evidence-needed", required=True,
+                              help="Semicolon-separated evidence still missing")
+    plan_propose.add_argument("--exit-criteria", required=True,
+                              help="Semicolon-separated criteria to end the review")
+    plan_approve = plan_actions.add_parser("approve",
+                                           help="Approve the plan against the latest "
+                                                "approved footprint (every entry must "
+                                                "have evidence, version and time)")
+    plan_approve.add_argument("case_id")
+    plan_approve.add_argument("--reason", required=True)
+    plan_show = plan_actions.add_parser("show", help="Show the plan and live blockers")
+    plan_show.add_argument("case_id")
     hunter = commands.add_parser("hunter-sync", help="Reconcile a CVE Hunter source DB")
     hunter.add_argument("case_id")
     hunter.add_argument("hunter_db", type=Path)
@@ -189,7 +232,8 @@ def run_case(argv: Sequence[str]) -> None:
         adding_evidence = args.action == "evidence" and args.operation == "add"
         importing_report = args.action == "import"
         mode = "rw" if args.action in ("new", "review", "import", "hunter-sync",
-                                       "watcher-run") or adding_evidence else "ro"
+                                       "watcher-run", "footprint", "plan") \
+               or adding_evidence else "ro"
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
@@ -208,11 +252,11 @@ def run_case(argv: Sequence[str]) -> None:
                         id TEXT PRIMARY KEY, case_id TEXT NOT NULL REFERENCES casefile(id),
                         created_at TEXT NOT NULL, UNIQUE(case_id, id))""")
                     db.execute("PRAGMA user_version=1")
-                elif version not in (1, 2, 3, 4, 5, 6):
+                elif version not in (1, 2, 3, 4, 5, 6, 7):
                     parser.error(f"unsupported case database schema {version}")
 
                 if adding_evidence or args.action in ("review", "import", "hunter-sync",
-                                                      "watcher-run"):
+                                                      "watcher-run", "footprint", "plan"):
                     if not db.execute("SELECT 1 FROM casefile WHERE id=?", (args.case_id,)).fetchone():
                         parser.error("case not found")
                     # Loop mode deliberately skips this pre-validation: a bad
@@ -227,6 +271,7 @@ def run_case(argv: Sequence[str]) -> None:
                         from websec_test import hunter_import
                         hunter_import.validate_source(args.hunter_db)
                     from websec_test.store import (upgrade_evidence_schema,
+                                                   upgrade_footprint_schema,
                                                    upgrade_hunter_schema,
                                                    upgrade_import_schema,
                                                    upgrade_review_schema,
@@ -242,18 +287,26 @@ def run_case(argv: Sequence[str]) -> None:
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
                     if version == 3 and args.action in ("import", "hunter-sync",
-                                                        "watcher-run"):
+                                                        "watcher-run", "footprint",
+                                                        "plan"):
                         upgrade_import_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
-                    if version == 4 and args.action in ("hunter-sync", "watcher-run"):
+                    if version == 4 and args.action in ("hunter-sync", "watcher-run",
+                                                        "footprint", "plan"):
                         upgrade_hunter_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
-                    if version == 5 and args.action == "watcher-run":
+                    if version == 5 and args.action in ("watcher-run", "footprint",
+                                                        "plan"):
                         upgrade_watcher_schema(db, path)
+                        db.commit()
+                        db.execute("BEGIN IMMEDIATE")
+                        version = db.execute("PRAGMA user_version").fetchone()[0]
+                    if version == 6 and args.action in ("footprint", "plan"):
+                        upgrade_footprint_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -279,6 +332,34 @@ def run_case(argv: Sequence[str]) -> None:
                                       (args.case_id,)).fetchone():
                         parser.error("case not found")
                     result = watcher.read_status(db, args.case_id)
+                elif args.action == "footprint":
+                    from websec_test import footprint
+                    if args.operation == "add":
+                        result = footprint.propose(db, args.case_id, asset=args.asset,
+                                                   source=args.source, tech=args.tech,
+                                                   version=args.version,
+                                                   observed_at=args.observed_at,
+                                                   evidence_artifact_id=args.evidence)
+                    elif args.operation == "list":
+                        result = footprint.list_entries(db, args.case_id)
+                    elif args.operation == "diff":
+                        result = footprint.diff(db, args.case_id, args.proposal_id)
+                    else:
+                        result = footprint.decide(db, args.case_id, args.proposal_id,
+                                                  args.token, args.operation == "accept",
+                                                  args.reason)
+                elif args.action == "plan":
+                    from websec_test import footprint
+                    if args.operation == "propose":
+                        result = footprint.plan_propose(
+                            db, args.case_id,
+                            questions=args.questions.split(";"),
+                            evidence_needed=args.evidence_needed.split(";"),
+                            exit_criteria=args.exit_criteria.split(";"))
+                    elif args.operation == "approve":
+                        result = footprint.plan_approve(db, args.case_id, args.reason)
+                    else:
+                        result = footprint.plan_show(db, args.case_id)
                 elif args.action == "review":
                     from websec_test import review
                     if args.operation == "list":

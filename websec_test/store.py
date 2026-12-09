@@ -34,6 +34,11 @@ def upgrade_watcher_schema(db: sqlite3.Connection, path: Path) -> None:
     _upgrade(db, path, create_watcher_schema, 5, 6)
 
 
+def upgrade_footprint_schema(db: sqlite3.Connection, path: Path) -> None:
+    from websec_test.footprint import create_schema as create_footprint_schema
+    _upgrade(db, path, create_footprint_schema, 6, 7)
+
+
 def _upgrade(db: sqlite3.Connection, path: Path, migrate: Callable, old: int, new: int) -> None:
     """Trial the upgrade in a recovery snapshot before changing the live DB."""
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".backup-", delete=False) as tmp:
