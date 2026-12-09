@@ -3,8 +3,13 @@
 Opens hunter.db read-only, reads a consistent snapshot in one source
 transaction, stores each logical row as a source_snapshot, tracks presence
 transitions (including A -> B -> A absence events) in source_state, and
-queues at most one pending hunter_proposal per changed logical key. The
+queues at most one pending hunter_proposal per logical key per case. The
 source is never written.
+
+Logical keys are JSON-encoded tuples (collision-free for untrusted source
+data). hunter_proposal is keyed (case_id, source_instance, table_name,
+logical_key): one row per key, content_hash updated on change, so resolving
+a proposal never bricks later syncs.
 """
 
 from datetime import datetime, timezone
@@ -39,12 +44,13 @@ def create_schema(db: sqlite3.Connection) -> None:
         seen_at TEXT NOT NULL
     )""")
     db.execute("""CREATE TABLE IF NOT EXISTS source_state (
+        case_id TEXT NOT NULL REFERENCES casefile(id),
         source_instance TEXT NOT NULL,
         table_name TEXT NOT NULL,
         logical_key TEXT NOT NULL,
         last_snapshot_id TEXT NOT NULL REFERENCES source_snapshot(id),
         present INTEGER NOT NULL,
-        PRIMARY KEY (source_instance, table_name, logical_key)
+        PRIMARY KEY (case_id, source_instance, table_name, logical_key)
     )""")
     db.execute("""CREATE TABLE IF NOT EXISTS hunter_proposal (
         id TEXT PRIMARY KEY,
@@ -55,7 +61,7 @@ def create_schema(db: sqlite3.Connection) -> None:
         content_hash TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('pending', 'resolved')),
         created_at TEXT NOT NULL,
-        UNIQUE(source_instance, table_name, logical_key, content_hash)
+        UNIQUE(case_id, source_instance, table_name, logical_key)
     )""")
     db.execute("CREATE INDEX IF NOT EXISTS source_snapshot_case "
                "ON source_snapshot(case_id, table_name, seen_at)")
@@ -73,8 +79,28 @@ def _open_readonly(path: Path) -> sqlite3.Connection:
     return db
 
 
+def validate_source(hunter_path: Path) -> None:
+    """Raise HunterSourceError when the source is missing or unsupported.
+
+    Called before any case-DB migration so a bad source cannot leave the
+    live database upgraded past its previous version.
+    """
+    src = _open_readonly(hunter_path)
+    try:
+        _validate_schema(src)
+    finally:
+        src.close()
+
+
 def _source_instance(path: Path) -> str:
     return hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
+
+
+def _logical_key(data: dict, key_columns: tuple[str, ...]) -> str:
+    # JSON-encoded tuple: collision-free even when source values contain
+    # the old delimiter characters.
+    return json.dumps([str(data.get(col, "")) for col in key_columns],
+                      ensure_ascii=False, separators=(",", ":"))
 
 
 def _validate_schema(src: sqlite3.Connection) -> None:
@@ -97,8 +123,8 @@ def _read_rows(src: sqlite3.Connection, table: str) -> list[dict]:
     out = []
     for row in rows:
         data = dict(row)
-        key = "|".join(str(data.get(col, "")) for col in key_columns)
-        out.append({"table": table, "key": key, "data": data})
+        out.append({"table": table, "key": _logical_key(data, key_columns),
+                    "data": data})
     return out
 
 
@@ -138,41 +164,53 @@ def sync_hunter(db: sqlite3.Connection, case_id: str, hunter_path: Path) -> dict
                             entry["key"], content_hash, raw, seen_at))
                 snapshots += 1
                 prev = db.execute("""SELECT present FROM source_state
-                    WHERE source_instance=? AND table_name=? AND logical_key=?""",
-                                  (source_instance, table, entry["key"])).fetchone()
-                # Queue only when the row is new or its content changed, and
-                # no pending proposal already covers this exact content.
-                changed = prev is None or prev["present"] == 0
-                already_pending = db.execute("""SELECT 1 FROM hunter_proposal
-                    WHERE source_instance=? AND table_name=? AND logical_key=?
-                      AND content_hash=? AND status='pending' LIMIT 1""",
-                                             (source_instance, table, entry["key"],
-                                              content_hash)).fetchone()
-                if table == "findings" and entry["data"].get("status") == "kept" \
-                        and (changed or already_pending is None) and not already_pending:
-                    proposal_id = str(uuid4())
-                    db.execute("""INSERT INTO hunter_proposal
-                        (id, case_id, source_instance, table_name, logical_key,
-                         content_hash, status, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)""",
-                               (proposal_id, case_id, source_instance, table,
-                                entry["key"], content_hash, seen_at))
-                    proposals_queued += 1
+                    WHERE case_id=? AND source_instance=? AND table_name=?
+                      AND logical_key=?""",
+                                  (case_id, source_instance, table, entry["key"])).fetchone()
+                reappearance = prev is None or prev["present"] == 0
+                if table == "findings" and entry["data"].get("status") == "kept":
+                    # One proposal row per key: queue on first sight or
+                    # reappearance; refresh content_hash when it changes.
+                    existing = db.execute("""SELECT id, content_hash, status
+                        FROM hunter_proposal
+                        WHERE case_id=? AND source_instance=? AND table_name=?
+                          AND logical_key=?""",
+                                          (case_id, source_instance, table,
+                                           entry["key"])).fetchone()
+                    if existing is None:
+                        db.execute("""INSERT INTO hunter_proposal
+                            (id, case_id, source_instance, table_name, logical_key,
+                             content_hash, status, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)""",
+                                   (str(uuid4()), case_id, source_instance, table,
+                                    entry["key"], content_hash, seen_at))
+                        proposals_queued += 1
+                    elif existing["status"] == "pending" and \
+                            existing["content_hash"] != content_hash:
+                        db.execute("""UPDATE hunter_proposal SET content_hash=?
+                            WHERE id=?""", (content_hash, existing["id"]))
+                        proposals_queued += 1
                 db.execute("""INSERT INTO source_state
-                    (source_instance, table_name, logical_key, last_snapshot_id, present)
-                    VALUES (?, ?, ?, ?, 1)
-                    ON CONFLICT(source_instance, table_name, logical_key)
-                    DO UPDATE SET last_snapshot_id=excluded.last_snapshot_id, present=1""",
-                           (source_instance, table, entry["key"], snapshot_id))
-            # Rows absent from this read: mark absent, keep the last snapshot.
+                    (case_id, source_instance, table_name, logical_key,
+                     last_snapshot_id, present)
+                    VALUES (?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(case_id, source_instance, table_name, logical_key)
+                    DO UPDATE SET last_snapshot_id=excluded.last_snapshot_id,
+                                  present=1""",
+                           (case_id, source_instance, table, entry["key"],
+                            snapshot_id))
+            # Rows absent from this read: mark absent (only on a 1->0
+            # transition), keep the last snapshot.
             for row in db.execute("""SELECT logical_key FROM source_state
-                WHERE source_instance=? AND table_name=?""",
-                                  (source_instance, table)).fetchall():
+                WHERE case_id=? AND source_instance=? AND table_name=?
+                  AND present=1""",
+                                  (case_id, source_instance, table)).fetchall():
                 if row["logical_key"] not in seen_keys:
                     absent_events += 1
                     db.execute("""UPDATE source_state SET present=0
-                        WHERE source_instance=? AND table_name=? AND logical_key=?""",
-                               (source_instance, table, row["logical_key"]))
+                        WHERE case_id=? AND source_instance=? AND table_name=?
+                          AND logical_key=?""",
+                               (case_id, source_instance, table, row["logical_key"]))
         src.rollback()  # close the read transaction; nothing was written
         return {"status": "ok", "snapshots": snapshots,
                 "absent_events": absent_events,

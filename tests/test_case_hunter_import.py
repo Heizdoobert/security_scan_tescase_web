@@ -204,3 +204,104 @@ def test_readonly_source_connection(tmp_path) -> None:
     with sqlite3.connect(hunter) as src:
         assert src.execute("SELECT COUNT(*) FROM findings").fetchone()[0] == 1
     db.close()
+
+
+def test_resolved_proposal_does_not_brick_resync(tmp_path) -> None:
+    # E1-F1 regression: resolving a proposal then resyncing unchanged source
+    # must not raise UNIQUE constraint errors.
+    hunter = tmp_path / "hunter.db"
+    _make_hunter_db(hunter, [("shop", "CVE-1", "nginx", "kept", "high")])
+    db = _connect(str(tmp_path / "case.db"))
+    _prepare_case(db)
+    with db:
+        hunter_import.sync_hunter(db, "one", hunter)
+        # Resolve the pending proposal (simulates the T7+ consumer).
+        db.execute("UPDATE hunter_proposal SET status='resolved'")
+        db.commit()
+        # Resync twice: unchanged source must not crash.
+        first = hunter_import.sync_hunter(db, "one", hunter)
+        second = hunter_import.sync_hunter(db, "one", hunter)
+    assert first["status"] == "ok"
+    assert second["status"] == "ok"
+    # Still exactly one proposal row for the key (not duplicated).
+    assert db.execute("SELECT COUNT(*) FROM hunter_proposal").fetchone()[0] == 1
+    db.close()
+
+
+def test_logical_key_delimiter_collision_safe(tmp_path) -> None:
+    # E1-F2 regression: source values containing '|' must not collide.
+    hunter = tmp_path / "hunter.db"
+    _make_hunter_db(hunter, [("shop", "CVE-1", "nginx", "kept", "high"),
+                              ("shop", "CVE-2", "nginx", "kept", "high")])
+    # Add a row whose key parts contain the old delimiter character.
+    with sqlite3.connect(hunter) as src:
+        src.execute("INSERT INTO findings (site,cve_id,matched_tech,status,"
+                   "detected_at,severity) VALUES ('shop','a|b','c','kept',"
+                   "'2026-12-08T00:00:00Z','high')")
+        src.commit()
+    db = _connect(str(tmp_path / "case.db"))
+    _prepare_case(db)
+    with db:
+        result = hunter_import.sync_hunter(db, "one", hunter)
+    assert result["snapshots"] == 3
+    keys = [row["logical_key"] for row in db.execute(
+        "SELECT DISTINCT logical_key FROM source_snapshot")]
+    assert len(keys) == 3  # no collision collapse
+    db.close()
+
+
+def test_source_state_is_case_scoped(tmp_path) -> None:
+    # E1-F3 regression: two cases sharing one source must not leak presence.
+    hunter = tmp_path / "hunter.db"
+    _make_hunter_db(hunter, [("shop", "CVE-1", "nginx", "kept", "high")])
+    db = _connect(str(tmp_path / "case.db"))
+    _prepare_case(db)
+    db.execute("INSERT INTO casefile (id,head_revision_id) VALUES ('two','head-two')")
+    db.execute("INSERT INTO revision (id,case_id,created_at) VALUES ('head-two','two',"
+               "'2026-12-08T00:00:00+00:00')")
+    db.commit()
+    with db:
+        hunter_import.sync_hunter(db, "one", hunter)
+        hunter_import.sync_hunter(db, "two", hunter)
+        # Delete the source row: both cases must record the absence independently.
+        with sqlite3.connect(hunter) as src:
+            src.execute("DELETE FROM findings")
+            src.commit()
+        hunter_import.sync_hunter(db, "one", hunter)
+        hunter_import.sync_hunter(db, "two", hunter)
+    states = db.execute("""SELECT case_id, present FROM source_state
+        ORDER BY case_id""").fetchall()
+    assert [row["case_id"] for row in states] == ["one", "two"]
+    assert all(row["present"] == 0 for row in states)
+    db.close()
+
+
+def test_bad_source_leaves_case_db_at_previous_version(tmp_path) -> None:
+    # E2-F1 regression: a bad source must not upgrade the live case DB.
+    # Use a fresh v1 case DB (no hunter tables yet) and verify the CLI
+    # rejects the bad source without migrating.
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "WEBSEC_CASE_HOME": str(tmp_path / "private")}
+    # Create a fresh v1 case.
+    result = subprocess.run([sys.executable, "-m", "websec_test", "case", "new", "demo"],
+                            env=env, capture_output=True, text=True, check=True)
+    case = json.loads(result.stdout)
+    # Create a bad hunter source (missing required tables).
+    bad_source = tmp_path / "bad.db"
+    with sqlite3.connect(bad_source) as src:
+        src.execute("CREATE TABLE sites (id INTEGER PRIMARY KEY)")
+    # Attempt hunter-sync with the bad source: must fail cleanly.
+    result = subprocess.run([sys.executable, "-m", "websec_test", "case", "hunter-sync",
+                             case["id"], str(bad_source)],
+                            env=env, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "hunter source" in result.stderr
+    # The live case DB must NOT have been migrated to v5.
+    with sqlite3.connect(tmp_path / "private" / "cases.db") as db:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        assert version < 5  # still at v1 (or whatever pre-hunter-sync was)
+        assert not db.execute("""SELECT name FROM sqlite_master
+            WHERE name='source_snapshot'""").fetchall()

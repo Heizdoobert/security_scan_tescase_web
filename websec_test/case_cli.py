@@ -12,6 +12,7 @@ from typing import Sequence
 from uuid import uuid4
 
 from websec_test import websec_import
+from websec_test.hunter_import import HunterSourceError
 
 
 def _check_private_path(path: Path, *, directory: bool) -> None:
@@ -131,7 +132,6 @@ def run_case(argv: Sequence[str]) -> None:
 
         adding_evidence = args.action == "evidence" and args.operation == "add"
         importing_report = args.action == "import"
-        syncing_hunter = args.action == "hunter-sync"
         mode = "rw" if args.action in ("new", "review", "import", "hunter-sync") or adding_evidence else "ro"
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True)) as db:
             db.row_factory = sqlite3.Row
@@ -157,6 +157,11 @@ def run_case(argv: Sequence[str]) -> None:
                 if adding_evidence or args.action in ("review", "import", "hunter-sync"):
                     if not db.execute("SELECT 1 FROM casefile WHERE id=?", (args.case_id,)).fetchone():
                         parser.error("case not found")
+                    if args.action == "hunter-sync":
+                        # Validate the source BEFORE migrating so a bad source
+                        # cannot leave the live DB upgraded past its version.
+                        from websec_test import hunter_import
+                        hunter_import.validate_source(args.hunter_db)
                     from websec_test.store import (upgrade_evidence_schema,
                                                    upgrade_hunter_schema,
                                                    upgrade_import_schema,
@@ -224,3 +229,5 @@ def run_case(argv: Sequence[str]) -> None:
         print(json.dumps(result, ensure_ascii=False))
     except (OSError, ValueError, LookupError, sqlite3.Error) as error:
         parser.exit(1, f"case database: {error}\n")
+    except HunterSourceError as error:
+        parser.exit(1, f"hunter source: {error}\n")
