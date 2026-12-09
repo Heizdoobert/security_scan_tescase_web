@@ -60,10 +60,9 @@ def _load_report(raw: bytes) -> dict:
 
 
 def _missing_fields(finding: dict) -> list[str]:
-    missing = [key for key in FINDING_KEYS if key not in finding]
-    if "observed_at" not in finding:
-        missing.append("observed_at")
-    return sorted(missing)
+    # observed_at is backfilled from the report timestamp, so its absence is
+    # not a defect; only genuine reporter fields count as missing.
+    return sorted(key for key in FINDING_KEYS if key not in finding)
 
 
 def _needs_review(finding: dict, missing: list[str]) -> bool:

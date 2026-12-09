@@ -75,7 +75,8 @@ def test_current_import_queues_fail_finding_with_provenance(tmp_path) -> None:
         result = websec_import.import_report(db, "one", report_path, "analyst")
     assert result["report_sha256"]
     assert len(result["finding_ids"]) == 2
-    # Only the fail finding needs review, so only it enters the queue.
+    # Only the fail finding needs review at the finding level; the report
+    # artifact is queued once because at least one finding needs review.
     queued = review.list_proposals(db, "one")
     assert len(queued) == 1
     payload = _finding_payload(db, result["finding_ids"][1])
@@ -84,8 +85,8 @@ def test_current_import_queues_fail_finding_with_provenance(tmp_path) -> None:
     assert payload["status"] == "fail"
     assert payload["source"] == "websec-json"
     assert payload["needs_review"] is True
-    # observed_at is absent on the finding row and flagged as missing
-    assert payload["missing_fields"] == ["observed_at"]
+    # Complete reporter fields count as present; observed_at is backfilled, not missing
+    assert payload["missing_fields"] == []
     # observed_at falls back to the report timestamp
     assert payload["observed_at"] == "2026-12-08T07:30:00+00:00"
     # The original report bytes are stored and verifiable.
@@ -104,8 +105,7 @@ def test_legacy_report_imports_and_flags_missing_fields(tmp_path) -> None:
     assert len(result["finding_ids"]) == 1
     payload = _finding_payload(db, result["finding_ids"][0])
     assert payload["missing_fields"] == sorted(["module", "endpoint", "severity",
-                                                "expected", "actual", "recommendation",
-                                                "observed_at"])
+                                                "expected", "actual", "recommendation"])
     assert payload["needs_review"] is True
     db.close()
 
