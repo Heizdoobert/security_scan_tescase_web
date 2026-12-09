@@ -24,6 +24,11 @@ def upgrade_import_schema(db: sqlite3.Connection, path: Path) -> None:
     _upgrade(db, path, create_import_schema, 3, 4)
 
 
+def upgrade_hunter_schema(db: sqlite3.Connection, path: Path) -> None:
+    from websec_test.hunter_import import create_schema as create_hunter_schema
+    _upgrade(db, path, create_hunter_schema, 4, 5)
+
+
 def _upgrade(db: sqlite3.Connection, path: Path, migrate: Callable, old: int, new: int) -> None:
     """Trial the upgrade in a recovery snapshot before changing the live DB."""
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".backup-", delete=False) as tmp:

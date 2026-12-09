@@ -174,6 +174,57 @@ def test_legacy_v2_artifacts_queued_once(monkeypatch, tmp_path, capsys) -> None:
         assert not backup.execute("SELECT name FROM sqlite_master WHERE name='proposal'").fetchall()
 
 
+def test_cli_hunter_sync_reconciles_source(tmp_path) -> None:
+    env = {**os.environ, "WEBSEC_CASE_HOME": str(tmp_path / "private")}
+
+    def command(*args: str) -> dict:
+        result = subprocess.run([sys.executable, "-m", "websec_test", "case", *args],
+                                env=env, capture_output=True, text=True, check=True)
+        return json.loads(result.stdout)
+
+    case = command("new", "hunter-case")
+    hunter = tmp_path / "hunter.db"
+    with sqlite3.connect(hunter) as src:
+        src.executescript("""
+            CREATE TABLE findings (
+                site TEXT NOT NULL, cve_id TEXT NOT NULL, matched_tech TEXT NOT NULL,
+                matched_version TEXT NOT NULL DEFAULT '', ecosystem TEXT NOT NULL DEFAULT '',
+                affected_pkg TEXT NOT NULL DEFAULT '', range_min TEXT NOT NULL DEFAULT '',
+                range_max TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT '',
+                cvss_score REAL, kev INTEGER NOT NULL DEFAULT 0,
+                confidence TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'kept' CHECK (status IN ('kept','dropped')),
+                reason TEXT NOT NULL DEFAULT '', "references" TEXT NOT NULL DEFAULT '',
+                detected_at TEXT NOT NULL, UNIQUE(site, cve_id, matched_tech));
+            CREATE TABLE fingerprints (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, site TEXT NOT NULL,
+                started TEXT NOT NULL, tech TEXT NOT NULL,
+                version TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '',
+                UNIQUE(site, tech));
+            CREATE TABLE assess_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, site TEXT NOT NULL,
+                category TEXT NOT NULL, check_id TEXT NOT NULL, title TEXT NOT NULL,
+                severity TEXT NOT NULL, cvss_score REAL,
+                cvss_vector TEXT NOT NULL DEFAULT '', cwe TEXT NOT NULL DEFAULT '',
+                owasp TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+                impact TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '',
+                remediation TEXT NOT NULL DEFAULT '', "references" TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'found', created_at TEXT NOT NULL,
+                UNIQUE(site, check_id));
+            INSERT INTO findings (site, cve_id, matched_tech, status, detected_at, severity)
+            VALUES ('shop', 'CVE-1', 'nginx', 'kept', '2026-12-08T00:00:00Z', 'high');
+        """)
+    result = command("hunter-sync", case["id"], str(hunter))
+    assert result["status"] == "ok"
+    assert result["snapshots"] == 1
+    assert result["proposals_queued"] == 1
+    # Schema migrated v1 -> v5 through the real CLI path.
+    with sqlite3.connect(tmp_path / "private" / "cases.db") as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("SELECT COUNT(*) FROM source_snapshot").fetchone()[0] == 1
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
 def test_cli_imports_current_and_legacy_reports(monkeypatch, tmp_path, capsys) -> None:
     root = tmp_path / "store"
     monkeypatch.setenv("WEBSEC_CASE_HOME", str(root))

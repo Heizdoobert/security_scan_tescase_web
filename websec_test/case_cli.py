@@ -92,6 +92,9 @@ def run_case(argv: Sequence[str]) -> None:
     importer.add_argument("case_id")
     importer.add_argument("report", type=Path)
     importer.add_argument("--author", required=True)
+    hunter = commands.add_parser("hunter-sync", help="Reconcile a CVE Hunter source DB")
+    hunter.add_argument("case_id")
+    hunter.add_argument("hunter_db", type=Path)
     args = parser.parse_args(argv)
     if args.action == "new" and not args.target.strip():
         parser.error("target must contain a label")
@@ -128,7 +131,8 @@ def run_case(argv: Sequence[str]) -> None:
 
         adding_evidence = args.action == "evidence" and args.operation == "add"
         importing_report = args.action == "import"
-        mode = "rw" if args.action in ("new", "review", "import") or adding_evidence else "ro"
+        syncing_hunter = args.action == "hunter-sync"
+        mode = "rw" if args.action in ("new", "review", "import", "hunter-sync") or adding_evidence else "ro"
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
@@ -147,13 +151,14 @@ def run_case(argv: Sequence[str]) -> None:
                         id TEXT PRIMARY KEY, case_id TEXT NOT NULL REFERENCES casefile(id),
                         created_at TEXT NOT NULL, UNIQUE(case_id, id))""")
                     db.execute("PRAGMA user_version=1")
-                elif version not in (1, 2, 3, 4):
+                elif version not in (1, 2, 3, 4, 5):
                     parser.error(f"unsupported case database schema {version}")
 
-                if adding_evidence or args.action in ("review", "import"):
+                if adding_evidence or args.action in ("review", "import", "hunter-sync"):
                     if not db.execute("SELECT 1 FROM casefile WHERE id=?", (args.case_id,)).fetchone():
                         parser.error("case not found")
                     from websec_test.store import (upgrade_evidence_schema,
+                                                   upgrade_hunter_schema,
                                                    upgrade_import_schema,
                                                    upgrade_review_schema)
                     if version == 1:
@@ -166,8 +171,13 @@ def run_case(argv: Sequence[str]) -> None:
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
-                    if version == 3 and args.action == "import":
+                    if version == 3 and args.action in ("import", "hunter-sync"):
                         upgrade_import_schema(db, path)
+                        db.commit()
+                        db.execute("BEGIN IMMEDIATE")
+                        version = db.execute("PRAGMA user_version").fetchone()[0]
+                    if version == 4 and args.action == "hunter-sync":
+                        upgrade_hunter_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -175,6 +185,9 @@ def run_case(argv: Sequence[str]) -> None:
                 if args.action == "import":
                     result = websec_import.import_report(db, args.case_id, args.report,
                                                          args.author)
+                elif args.action == "hunter-sync":
+                    from websec_test import hunter_import
+                    result = hunter_import.sync_hunter(db, args.case_id, args.hunter_db)
                 elif args.action == "review":
                     from websec_test import review
                     if args.operation == "list":
