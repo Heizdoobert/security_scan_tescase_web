@@ -206,6 +206,25 @@ def run_case(argv: Sequence[str]) -> None:
         sub.add_argument("proposal_id")
         sub.add_argument("--token", required=True, help="Token from the diff you reviewed")
         sub.add_argument("--reason", required=True)
+    report = commands.add_parser("report", help="Review the whole draft report")
+    rp_actions = report.add_subparsers(dest="operation", required=True)
+    rp_show = rp_actions.add_parser("show", help="Show every item and its blocking reasons")
+    rp_show.add_argument("case_id")
+    rp_diff = rp_actions.add_parser("diff", help="Preview the report state and get a one-shot token")
+    rp_diff.add_argument("case_id")
+    rp_approve = rp_actions.add_parser("approve", help="Approve the whole report (refused while any item blocks)")
+    rp_approve.add_argument("case_id")
+    rp_approve.add_argument("--token", required=True, help="Token from the diff you reviewed")
+    rp_approve.add_argument("--reason", required=True)
+    rp_decide = rp_actions.add_parser("decide", help="Record an item decision (confirmed / wrong)")
+    rp_decide.add_argument("case_id")
+    rp_decide.add_argument("finding_id")
+    rp_decide.add_argument("--action", dest="decision_action",
+                           choices=("confirmed", "wrong"), required=True)
+    rp_decide.add_argument("--token", required=True, help="Token from the diff you reviewed")
+    rp_decide.add_argument("--reason", required=True)
+    rp_decide.add_argument("--evidence", default="",
+                           help="Semicolon-separated artifact IDs grounding the decision (required for 'wrong')")
     hunter = commands.add_parser("hunter-sync", help="Reconcile a CVE Hunter source DB")
     hunter.add_argument("case_id")
     hunter.add_argument("hunter_db", type=Path)
@@ -272,7 +291,8 @@ def run_case(argv: Sequence[str]) -> None:
         adding_evidence = args.action == "evidence" and args.operation == "add"
         importing_report = args.action == "import"
         mode = "rw" if args.action in ("new", "review", "import", "hunter-sync",
-                                       "watcher-run", "footprint", "plan", "merge") \
+                                       "watcher-run", "footprint", "plan", "merge",
+                                       "report") \
                or adding_evidence else "ro"
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True)) as db:
             db.row_factory = sqlite3.Row
@@ -292,12 +312,12 @@ def run_case(argv: Sequence[str]) -> None:
                         id TEXT PRIMARY KEY, case_id TEXT NOT NULL REFERENCES casefile(id),
                         created_at TEXT NOT NULL, UNIQUE(case_id, id))""")
                     db.execute("PRAGMA user_version=1")
-                elif version not in (1, 2, 3, 4, 5, 6, 7, 8):
+                elif version not in (1, 2, 3, 4, 5, 6, 7, 8, 9):
                     parser.error(f"unsupported case database schema {version}")
 
                 if adding_evidence or args.action in ("review", "import", "hunter-sync",
                                                       "watcher-run", "footprint", "plan",
-                                                      "merge"):
+                                                      "merge", "report"):
                     if not db.execute("SELECT 1 FROM casefile WHERE id=?", (args.case_id,)).fetchone():
                         parser.error("case not found")
                     # Loop mode deliberately skips this pre-validation: a bad
@@ -316,6 +336,7 @@ def run_case(argv: Sequence[str]) -> None:
                                                    upgrade_hunter_schema,
                                                    upgrade_import_schema,
                                                    upgrade_merge_schema,
+                                                   upgrade_report_schema,
                                                    upgrade_review_schema,
                                                    upgrade_watcher_schema)
                     if version == 1:
@@ -330,30 +351,37 @@ def run_case(argv: Sequence[str]) -> None:
                         version = db.execute("PRAGMA user_version").fetchone()[0]
                     if version == 3 and args.action in ("import", "hunter-sync",
                                                         "watcher-run", "footprint",
-                                                        "plan", "merge"):
+                                                        "plan", "merge", "report"):
                         upgrade_import_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
                     if version == 4 and args.action in ("hunter-sync", "watcher-run",
-                                                        "footprint", "plan", "merge"):
+                                                        "footprint", "plan", "merge",
+                                                        "report"):
                         upgrade_hunter_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
                     if version == 5 and args.action in ("watcher-run", "footprint",
-                                                        "plan", "merge"):
+                                                        "plan", "merge", "report"):
                         upgrade_watcher_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
-                    if version == 6 and args.action in ("footprint", "plan", "merge"):
+                    if version == 6 and args.action in ("footprint", "plan", "merge",
+                                                        "report"):
                         upgrade_footprint_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
-                    if version == 7 and args.action == "merge":
+                    if version == 7 and args.action in ("merge", "report"):
                         upgrade_merge_schema(db, path)
+                        db.commit()
+                        db.execute("BEGIN IMMEDIATE")
+                        version = db.execute("PRAGMA user_version").fetchone()[0]
+                    if version == 8 and args.action == "report":
+                        upgrade_report_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -438,6 +466,19 @@ def run_case(argv: Sequence[str]) -> None:
                     else:
                         result = merge.reject_restore(db, args.case_id, args.proposal_id,
                                                       args.token, args.reason)
+                elif args.action == "report":
+                    from websec_test import report_review
+                    if args.operation == "show":
+                        result = report_review.show(db, args.case_id)
+                    elif args.operation == "diff":
+                        result = report_review.diff(db, args.case_id)
+                    elif args.operation == "approve":
+                        result = report_review.approve(db, args.case_id, args.token,
+                                                       args.reason)
+                    else:
+                        result = report_review.decide(db, args.case_id, args.finding_id,
+                                                      args.decision_action, args.token, args.reason,
+                                                      [piece for piece in args.evidence.split(";") if piece.strip()])
                 elif args.action == "review":
                     from websec_test import review
                     if args.operation == "list":

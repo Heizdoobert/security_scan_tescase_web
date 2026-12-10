@@ -44,6 +44,11 @@ def upgrade_merge_schema(db: sqlite3.Connection, path: Path) -> None:
     _upgrade(db, path, create_merge_schema, 7, 8)
 
 
+def upgrade_report_schema(db: sqlite3.Connection, path: Path) -> None:
+    from websec_test.report_review import create_schema as create_report_schema
+    _upgrade(db, path, create_report_schema, 8, 9)
+
+
 def _upgrade(db: sqlite3.Connection, path: Path, migrate: Callable, old: int, new: int) -> None:
     """Trial the upgrade in a recovery snapshot before changing the live DB."""
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".backup-", delete=False) as tmp:
