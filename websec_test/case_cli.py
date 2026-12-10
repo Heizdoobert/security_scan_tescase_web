@@ -166,6 +166,46 @@ def run_case(argv: Sequence[str]) -> None:
     plan_approve.add_argument("--reason", required=True)
     plan_show = plan_actions.add_parser("show", help="Show the plan and live blockers")
     plan_show.add_argument("case_id")
+    merge = commands.add_parser("merge", help="Merge suspected-duplicate findings, or restore one")
+    mg_actions = merge.add_subparsers(dest="operation", required=True)
+    mg_compare = mg_actions.add_parser("compare", help="Sources, matching and differing points, both evidences")
+    mg_compare.add_argument("case_id")
+    mg_compare.add_argument("item_a_id")
+    mg_compare.add_argument("item_b_id")
+    mg_propose = mg_actions.add_parser("propose", help="Queue a merge proposal (same asset required)")
+    mg_propose.add_argument("case_id")
+    mg_propose.add_argument("item_a_id")
+    mg_propose.add_argument("item_b_id")
+    mg_list = mg_actions.add_parser("list", help="Show proposals, groups and merged items")
+    mg_list.add_argument("case_id")
+    mg_show = mg_actions.add_parser("show", help="Show one merge group with its decision history")
+    mg_show.add_argument("case_id")
+    mg_show.add_argument("merge_group_id")
+    mg_diff = mg_actions.add_parser("diff", help="Preview a pending merge and get a token")
+    mg_diff.add_argument("case_id")
+    mg_diff.add_argument("proposal_id")
+    for operation, help_text in (("accept", "Apply the previewed merge"),
+                                 ("reject", "Decline the previewed merge")):
+        sub = mg_actions.add_parser(operation, help=help_text)
+        sub.add_argument("case_id")
+        sub.add_argument("proposal_id")
+        sub.add_argument("--token", required=True, help="Token from the diff you reviewed")
+        sub.add_argument("--reason", required=True)
+    restore = mg_actions.add_parser("restore", help="Restore a merged pair (undo the group)")
+    rs_actions = restore.add_subparsers(dest="sub_operation", required=True)
+    rs_propose = rs_actions.add_parser("propose", help="Queue a restore proposal")
+    rs_propose.add_argument("case_id")
+    rs_propose.add_argument("merge_group_id")
+    rs_diff = rs_actions.add_parser("diff", help="Preview a pending restore and get a token")
+    rs_diff.add_argument("case_id")
+    rs_diff.add_argument("proposal_id")
+    for operation, help_text in (("accept", "Dissolve the group; both items re-open"),
+                                 ("reject", "Keep the group merged")):
+        sub = rs_actions.add_parser(operation, help=help_text)
+        sub.add_argument("case_id")
+        sub.add_argument("proposal_id")
+        sub.add_argument("--token", required=True, help="Token from the diff you reviewed")
+        sub.add_argument("--reason", required=True)
     hunter = commands.add_parser("hunter-sync", help="Reconcile a CVE Hunter source DB")
     hunter.add_argument("case_id")
     hunter.add_argument("hunter_db", type=Path)
@@ -232,7 +272,7 @@ def run_case(argv: Sequence[str]) -> None:
         adding_evidence = args.action == "evidence" and args.operation == "add"
         importing_report = args.action == "import"
         mode = "rw" if args.action in ("new", "review", "import", "hunter-sync",
-                                       "watcher-run", "footprint", "plan") \
+                                       "watcher-run", "footprint", "plan", "merge") \
                or adding_evidence else "ro"
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True)) as db:
             db.row_factory = sqlite3.Row
@@ -252,11 +292,12 @@ def run_case(argv: Sequence[str]) -> None:
                         id TEXT PRIMARY KEY, case_id TEXT NOT NULL REFERENCES casefile(id),
                         created_at TEXT NOT NULL, UNIQUE(case_id, id))""")
                     db.execute("PRAGMA user_version=1")
-                elif version not in (1, 2, 3, 4, 5, 6, 7):
+                elif version not in (1, 2, 3, 4, 5, 6, 7, 8):
                     parser.error(f"unsupported case database schema {version}")
 
                 if adding_evidence or args.action in ("review", "import", "hunter-sync",
-                                                      "watcher-run", "footprint", "plan"):
+                                                      "watcher-run", "footprint", "plan",
+                                                      "merge"):
                     if not db.execute("SELECT 1 FROM casefile WHERE id=?", (args.case_id,)).fetchone():
                         parser.error("case not found")
                     # Loop mode deliberately skips this pre-validation: a bad
@@ -274,6 +315,7 @@ def run_case(argv: Sequence[str]) -> None:
                                                    upgrade_footprint_schema,
                                                    upgrade_hunter_schema,
                                                    upgrade_import_schema,
+                                                   upgrade_merge_schema,
                                                    upgrade_review_schema,
                                                    upgrade_watcher_schema)
                     if version == 1:
@@ -288,25 +330,30 @@ def run_case(argv: Sequence[str]) -> None:
                         version = db.execute("PRAGMA user_version").fetchone()[0]
                     if version == 3 and args.action in ("import", "hunter-sync",
                                                         "watcher-run", "footprint",
-                                                        "plan"):
+                                                        "plan", "merge"):
                         upgrade_import_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
                     if version == 4 and args.action in ("hunter-sync", "watcher-run",
-                                                        "footprint", "plan"):
+                                                        "footprint", "plan", "merge"):
                         upgrade_hunter_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
                     if version == 5 and args.action in ("watcher-run", "footprint",
-                                                        "plan"):
+                                                        "plan", "merge"):
                         upgrade_watcher_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
-                    if version == 6 and args.action in ("footprint", "plan"):
+                    if version == 6 and args.action in ("footprint", "plan", "merge"):
                         upgrade_footprint_schema(db, path)
+                        db.commit()
+                        db.execute("BEGIN IMMEDIATE")
+                        version = db.execute("PRAGMA user_version").fetchone()[0]
+                    if version == 7 and args.action == "merge":
+                        upgrade_merge_schema(db, path)
                         db.commit()
                         db.execute("BEGIN IMMEDIATE")
                         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -360,6 +407,37 @@ def run_case(argv: Sequence[str]) -> None:
                         result = footprint.plan_approve(db, args.case_id, args.reason)
                     else:
                         result = footprint.plan_show(db, args.case_id)
+                elif args.action == "merge":
+                    from websec_test import merge
+                    if args.operation == "compare":
+                        result = merge.compare(db, args.case_id,
+                                               args.item_a_id, args.item_b_id)
+                    elif args.operation == "propose":
+                        result = merge.propose(db, args.case_id,
+                                               args.item_a_id, args.item_b_id)
+                    elif args.operation == "list":
+                        result = merge.list_state(db, args.case_id)
+                    elif args.operation == "show":
+                        result = merge.show_group(db, args.case_id, args.merge_group_id)
+                    elif args.operation == "diff":
+                        result = merge.diff(db, args.case_id, args.proposal_id)
+                    elif args.operation == "accept":
+                        result = merge.accept(db, args.case_id, args.proposal_id,
+                                              args.token, args.reason)
+                    elif args.operation == "reject":
+                        result = merge.reject(db, args.case_id, args.proposal_id,
+                                              args.token, args.reason)
+                    elif args.operation == "restore" and args.sub_operation == "propose":
+                        result = merge.propose_restore(db, args.case_id,
+                                                       args.merge_group_id)
+                    elif args.operation == "restore" and args.sub_operation == "diff":
+                        result = merge.restore_diff(db, args.case_id, args.proposal_id)
+                    elif args.operation == "restore" and args.sub_operation == "accept":
+                        result = merge.accept_restore(db, args.case_id, args.proposal_id,
+                                                      args.token, args.reason)
+                    else:
+                        result = merge.reject_restore(db, args.case_id, args.proposal_id,
+                                                      args.token, args.reason)
                 elif args.action == "review":
                     from websec_test import review
                     if args.operation == "list":
